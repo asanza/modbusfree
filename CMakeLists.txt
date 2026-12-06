@@ -17,6 +17,16 @@ endif()
 include(GNUInstallDirs)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/ModbusfreeConfigHeader.cmake)
 
+# The header carries the version too: both must agree.
+file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/include/modbusfree.h _mbf_version_lines
+    REGEX "^#define MB_VERSION_(MAJOR|MINOR|PATCH) [0-9]+$")
+string(REGEX REPLACE ".*MAJOR ([0-9]+);.*MINOR ([0-9]+);.*PATCH ([0-9]+).*" "\\1.\\2.\\3"
+    _mbf_header_version "${_mbf_version_lines}")
+if(NOT _mbf_header_version STREQUAL PROJECT_VERSION)
+    message(FATAL_ERROR "modbusfree: modbusfree.h says version ${_mbf_header_version}, "
+        "CMakeLists.txt says ${PROJECT_VERSION}")
+endif()
+
 # ------------------------------------------------------------ configuration --
 # Every option ends up in the generated modbusfree_config.h. See
 # include/modbusfree_config.example.h for what each one does.

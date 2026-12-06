@@ -1,0 +1,144 @@
+# Copyright (c) 2026 Diego Asanza
+# SPDX-License-Identifier: Apache-2.0
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call: # used by the release workflow
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  tests:
+    name: Tests (${{ matrix.cc }}, ${{ matrix.build }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { cc: gcc, build: Debug, sanitizers: "ON" }
+          - { cc: clang, build: Debug, sanitizers: "ON" }
+          - { cc: gcc, build: Release, sanitizers: "OFF" }
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Allow AddressSanitizer with the runner's ASLR settings
+        run: sudo sysctl vm.mmap_rnd_bits=28
+      - name: Configure
+        env:
+          CC: ${{ matrix.cc }}
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=${{ matrix.build }}
+          -DMODBUSFREE_WARNINGS_AS_ERRORS=ON
+          -DMODBUSFREE_TEST_SANITIZERS=${{ matrix.sanitizers }}
+      - name: Build
+        run: cmake --build build
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  cortex-m:
+    name: Cortex-M (${{ matrix.cpu }}, ${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cpu: cortex-m0plus
+            flags: -mcpu=cortex-m0plus -mthumb
+            name: RTU only
+            options: -DMODBUSFREE_RTU=ON -DMODBUSFREE_ASCII=OFF -DMODBUSFREE_TCP=OFF
+          - cpu: cortex-m4
+            flags: -mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16
+            name: all transports
+            options: -DMODBUSFREE_RTU=ON -DMODBUSFREE_ASCII=ON -DMODBUSFREE_TCP=ON
+          - cpu: cortex-m4
+            flags: -mcpu=cortex-m4 -mthumb
+            name: TCP only, no asserts
+            options: -DMODBUSFREE_RTU=OFF -DMODBUSFREE_ASCII=OFF -DMODBUSFREE_TCP=ON -DMODBUSFREE_ASSERT=OFF
+          - cpu: cortex-m33
+            flags: -mcpu=cortex-m33 -mthumb
+            name: defaults
+            options: ""
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install toolchain
+        run: sudo apt-get update && sudo apt-get install -y ninja-build gcc-arm-none-eabi
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi.cmake
+          -DMODBUSFREE_CPU_FLAGS="${{ matrix.flags }}"
+          -DCMAKE_BUILD_TYPE=MinSizeRel
+          -DMODBUSFREE_WARNINGS_AS_ERRORS=ON
+          ${{ matrix.options }}
+      - name: Build
+        run: cmake --build build
+      - name: Size
+        run: arm-none-eabi-size -t build/libmodbusfree.a
+
+  no-cmake:
+    name: Without CMake (example config)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install toolchain
+        run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi
+      - name: Compile like an IDE project would
+        run: |
+          mkdir -p cfg obj
+          cp include/modbusfree_config.example.h cfg/modbusfree_config.h
+          for f in src/*.c; do
+            arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -std=c99 -Os \
+              -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror \
+              -Icfg -Iinclude -c "$f" -o "obj/$(basename "${f%.c}").o"
+          done
+          arm-none-eabi-size -t obj/*.o
+
+  package:
+    name: Install and consume
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Build and install with TCP enabled
+        run: |
+          cmake -S . -B build -G Ninja -DMODBUSFREE_BUILD_TESTS=OFF -DMODBUSFREE_TCP=ON \
+            -DCMAKE_INSTALL_PREFIX="$PWD/prefix"
+          cmake --build build
+          cmake --install build
+          find prefix -type f | sort
+      - name: Consume with find_package
+        run: |
+          cmake -S tests/package -B consumer-installed -G Ninja -DCMAKE_PREFIX_PATH="$PWD/prefix"
+          cmake --build consumer-installed
+          ./consumer-installed/consumer | tee out.txt
+          grep -q "TCP 1" out.txt
+      - name: Consume with add_subdirectory
+        run: |
+          cmake -S tests/package -B consumer-subdir -G Ninja -DMODBUSFREE_SOURCE_DIR="$PWD" \
+            -DMODBUSFREE_ASCII=OFF
+          cmake --build consumer-subdir
+          ./consumer-subdir/consumer | tee out.txt
+          grep -q "ASCII 0" out.txt
+
+  format:
+    name: clang-format
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install clang-format 21
+        run: pipx install clang-format==21.1.8
+      - name: Check formatting
+        run: find src include tests -name '*.[ch]' | xargs clang-format --dry-run --Werror

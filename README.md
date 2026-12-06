@@ -1,5 +1,9 @@
 # modbusfree
 
+[![CI](https://github.com/asanza/modbusfree/actions/workflows/ci.yml/badge.svg)](https://github.com/asanza/modbusfree/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/asanza/modbusfree?include_prereleases)](https://github.com/asanza/modbusfree/releases)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 modbusfree is a Modbus server (slave) stack for embedded systems. It
 implements the Modbus Application Protocol over serial line (RTU and ASCII)
 and over TCP/IP.
@@ -23,6 +27,13 @@ by Christian Walter, and version 2.0 is a clean break from it:
 - Bugs from FreeModbus 1.x are fixed (see [Changelog.txt](Changelog.txt)).
   Valid requests get the same answers as in FreeModbus 1.x.
 
+## Getting it
+
+- **Releases:** [GitHub releases](https://github.com/asanza/modbusfree/releases)
+  provide the source tree, and `modbusfree-<version>-embedded.zip` with only
+  `src/`, `include/` and the license files, for adding to a firmware project.
+- **CMake:** use `FetchContent` or `add_subdirectory` (see below).
+
 ## Building
 
 ```sh
@@ -34,7 +45,13 @@ ctest --test-dir build          # host builds only
 In your project:
 
 ```cmake
-add_subdirectory(modbusfree)            # or FetchContent, or find_package(modbusfree 2)
+include(FetchContent)
+FetchContent_Declare(modbusfree
+    GIT_REPOSITORY https://github.com/asanza/modbusfree.git
+    GIT_TAG v2.0.0)
+set(MODBUSFREE_TCP ON)                  # options, before making it available
+FetchContent_MakeAvailable(modbusfree)  # or add_subdirectory, or find_package(modbusfree 2)
+
 target_link_libraries(app PRIVATE modbusfree::modbusfree)
 ```
 
@@ -268,6 +285,20 @@ byte at a time.
 - **Pinned to FreeModbus:** the behavioural suite was first run against
   FreeModbus 1.6 to pin down its wire behaviour. Tests marked "Behaviour
   change" cover the 1.x bugs fixed here.
+
+## Releasing
+
+1. Set the version in `project()` in `CMakeLists.txt` and in the
+   `MB_VERSION_*` macros in `include/modbusfree.h`. Configuring fails if they
+   disagree.
+2. Replace the first line of `Changelog.txt` with `YYYY-MM-DD modbusfree X.Y.Z`.
+3. Commit, then tag and push: `git tag vX.Y.Z && git push origin vX.Y.Z`.
+
+The Release workflow checks the tag against the project version and the
+changelog, runs the full CI, and publishes a GitHub release with the source
+archives, the embedded zip and their SHA-256 checksums. A tag with a suffix,
+such as `v2.1.0-rc1`, is published as a pre-release and does not need a dated
+changelog entry.
 
 ## License
 

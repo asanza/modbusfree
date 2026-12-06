@@ -131,7 +131,7 @@ static void test_random_noise_on_the_line(void)
             noise[k] = (uint8_t)rnd();
             if (h_mode() == H_ASCII && rnd() % 2)
             {
-                noise[k] = (uint8_t) ":0123456789ABCDEF\r\n"[rnd() % 19];
+                noise[k] = (uint8_t)":0123456789ABCDEF\r\n"[rnd() % 19];
             }
         }
         h_rx_bytes(noise, len);

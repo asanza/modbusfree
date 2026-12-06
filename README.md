@@ -45,10 +45,11 @@ cmake -S . -B build-arm -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi.cmak
       -DMODBUSFREE_CPU_FLAGS="-mcpu=cortex-m4 -mthumb"
 ```
 
-The library compiles to about 2.9 KB (TCP only), 3.5 KB (RTU only) or 4.7 KB
+The library compiles to about 2.9 KB (TCP only), 3.7 KB (RTU only) or 5.1 KB
 (all transports) of Cortex-M4 code at `-Os`. One instance (`sizeof(mb_t)`)
-takes 468 bytes with the default configuration, mostly the 256-byte serial
-frame buffer, or 200 bytes in a TCP-only build.
+takes 500 bytes with the default configuration (RTU and ASCII), mostly the
+256-byte serial frame buffer; 468 bytes without ASCII; 200 bytes in a TCP-only
+build.
 
 ## Configuration
 
@@ -170,7 +171,8 @@ the configuration. The port interface section of
 |---|---|
 | `serial_init(ctx, baud, data_bits, parity, stop_bits)` | Configure the UART (8 data bits for RTU, 7 for ASCII) |
 | `serial_enable(ctx, rx, tx)` | Enable or disable the receive and transmit-empty interrupts |
-| `serial_get_byte` / `serial_put_byte` | Read or write the data register |
+| `serial_get_byte` / `serial_put_byte` | Read or write the data register (byte mode) |
+| `serial_send(ctx, data, len)` | Optional: buffered transmission, replaces `serial_put_byte` |
 | `timer_init(ctx, timeout_50us)` | Prepare a one-shot timer in 50 µs ticks |
 | `timer_enable` / `timer_disable` | Start (or restart) or stop the timer |
 | `serial_close`, `timer_close` | Optional, called by `mb_close()` |
@@ -193,6 +195,34 @@ void TIM2_IRQHandler(void)
 
 Each returns `true` when an event was posted, so an RTOS port can request a
 context switch.
+
+**Buffered serial I/O (DMA, FIFOs):** a port can move whole blocks instead of
+taking one interrupt per character, for either direction or both.
+
+- *Transmit:* provide `serial_send`. The stack hands over an RTU frame in one
+  block, and an ASCII frame in blocks of up to `MB_SER_TX_CHUNK` (32)
+  characters. Call `mb_port_on_tx_done(mb)` when a block has completely left
+  the transmitter, including the last stop bit, so that an RS-485 driver can
+  be switched back safely.
+- *Receive:* call `mb_port_on_rx_bytes(mb, data, len)` with whatever has
+  arrived, for example on a FIFO threshold or an idle-line interrupt. It is the
+  same as one `mb_port_on_rx()` per character. If the hardware detects the end
+  of a frame itself (an RTU receiver timeout of 3.5 characters), call
+  `mb_port_on_rx_frame(mb, data, len)` instead, and the frame is processed
+  without waiting for the t3.5 timer.
+
+```c
+void USART1_IRQHandler(void)            /* idle line: DMA has the frame */
+{
+    uint16_t len = RX_BUF_SIZE - dma_rx_remaining();
+    mb_port_on_rx_frame(&bus1, rx_buf, len);
+    dma_rx_restart();
+}
+void DMA1_TX_Complete_IRQHandler(void)  /* wait for TC before releasing RS-485 */
+{
+    mb_port_on_tx_done(&bus1);
+}
+```
 
 **TCP:**
 1. `tcp_init(ctx, port)` starts listening.
@@ -230,8 +260,8 @@ context switch.
 
 The tests in [`tests/`](tests) drive the stack through a simulated port, one
 byte at a time.
-- **Two event flavours:** each test file is built twice, once with the built-in
-  event slot and once with a port-provided event queue.
+- **Three flavours:** each test file is built three times: with the built-in
+  event slot, with a port-provided event queue, and with buffered serial I/O.
 - **Reduced configurations:** the `config_*` checks build the stack with
   single transports, no functions, small tables and so on. One of them builds
   from the example config, the way a non-CMake project does.

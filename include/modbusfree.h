@@ -224,11 +224,23 @@ typedef struct mb_port_ops
      * accept a character (including right after it has been enabled). */
     void (*serial_enable)(void *ctx, bool rx_enable, bool tx_enable);
 
-    /** Reads the received character. Called from mb_port_on_rx(). */
+    /** Reads the received character. Called from mb_port_on_rx(). Optional:
+     * a port that only uses mb_port_on_rx_bytes() or mb_port_on_rx_frame()
+     * does not need it. */
     bool (*serial_get_byte)(void *ctx, uint8_t *byte);
 
-    /** Writes a character. Called from mb_port_on_tx_empty(). */
+    /** Writes a character. Called from mb_port_on_tx_empty(). Required
+     * unless serial_send is provided. */
     bool (*serial_put_byte)(void *ctx, uint8_t byte);
+
+    /** Optional. Buffered transmission (DMA, FIFO): starts sending `len`
+     * characters. When set, the stack uses it instead of serial_put_byte and
+     * ignores mb_port_on_tx_empty(). An RTU frame is passed in one call; an
+     * ASCII frame in blocks of up to MB_SER_TX_CHUNK characters. `data`
+     * stays valid until the port calls mb_port_on_tx_done(), which it must
+     * do once the last character has left the transmitter (not from inside
+     * serial_send). Return false if the transfer cannot be started. */
+    bool (*serial_send)(void *ctx, const uint8_t *data, uint16_t len);
 
     /** Configures a one-shot timer of `timeout_50us` * 50 microseconds.
      * Return false on failure. */
@@ -292,12 +304,27 @@ typedef struct mb_port_ops
 /* --------------------------- port -> stack ---------------------------- */
 
 #if MB_RTU_ENABLED || MB_ASCII_ENABLED
-/** A character has been received. Returns true if an event was posted (an
- * RTOS port may want to request a context switch). */
+/** A character has been received; the stack reads it with serial_get_byte.
+ * Returns true if an event was posted (an RTOS port may want to request a
+ * context switch). */
 bool mb_port_on_rx(mb_t *mb);
 
-/** The transmitter can accept the next character. */
+/** Several characters have been received at once, for example from a UART
+ * FIFO or a DMA transfer ended by an idle line. The same as calling
+ * mb_port_on_rx() for each of them in order. The data is copied. */
+bool mb_port_on_rx_bytes(mb_t *mb, const uint8_t *data, uint16_t len);
+
+/** A complete frame has been received, its end detected by the port (for
+ * example a hardware receiver timeout of 3.5 characters in RTU). Like
+ * mb_port_on_rx_bytes(), but in RTU the frame ends at once instead of after
+ * the stack's t3.5 timer. In ASCII the frame ends with its LF as usual. */
+bool mb_port_on_rx_frame(mb_t *mb, const uint8_t *data, uint16_t len);
+
+/** The transmitter can accept the next character (byte mode only). */
 bool mb_port_on_tx_empty(mb_t *mb);
+
+/** The block passed to serial_send() has been transmitted completely. */
+bool mb_port_on_tx_done(mb_t *mb);
 
 /** The timer has expired. */
 bool mb_port_on_timer(mb_t *mb);
@@ -402,6 +429,11 @@ typedef struct mb_config
 /** Size of the serial frame buffer: address + PDU + CRC. */
 #define MB_SER_BUF_SIZE 256
 
+/** Largest block passed to serial_send() in ASCII mode, which encodes the
+ * frame into a buffer of this size as it goes. RTU sends from the frame
+ * buffer in one block. */
+#define MB_SER_TX_CHUNK 32
+
 /**
  * Instance storage. Allocate it statically or on the stack and pass it to
  * mb_init(). All members are private.
@@ -449,6 +481,9 @@ struct mb_instance
         volatile uint16_t tx_count;
         uint8_t *volatile tx_cur;
         uint8_t buf[MB_SER_BUF_SIZE];
+#if MB_ASCII_ENABLED
+        uint8_t tx_chunk[MB_SER_TX_CHUNK]; /* buffered ASCII transmission */
+#endif
     } ser;
 #endif
 };

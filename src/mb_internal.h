@@ -75,8 +75,11 @@ typedef struct mb_transport
      * the response, which send() takes back. */
     mb_err_t (*receive)(mb_t *mb, uint8_t *address, uint8_t **pdu, uint16_t *len);
     mb_err_t (*send)(mb_t *mb, uint8_t address, uint8_t *pdu, uint16_t len);
-    bool (*on_rx)(mb_t *mb);
+    /* Received characters, from mb_port_on_rx (one), _rx_bytes or _rx_frame
+     * (end_of_frame set). */
+    bool (*on_rx_bytes)(mb_t *mb, const uint8_t *data, uint16_t len, bool end_of_frame);
     bool (*on_tx_empty)(mb_t *mb);
+    bool (*on_tx_done)(mb_t *mb);
     bool (*on_timer)(mb_t *mb);
 } mb_transport_t;
 

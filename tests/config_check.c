@@ -91,7 +91,7 @@ static const mb_port_ops_t ops = {
 };
 
 /* The port table only holds the functions of the enabled transports. */
-#define SERIAL_OPS 10
+#define SERIAL_OPS 11
 #define TCP_OPS 5
 #define COMMON_OPS 4
 typedef char ops_table_has_only_enabled_transports

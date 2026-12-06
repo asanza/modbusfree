@@ -168,10 +168,24 @@ static mb_err_t rtu_send(mb_t *mb, uint8_t address, uint8_t *pdu, uint16_t len)
         buf[count++] = (uint8_t)(crc & 0xFF);
         buf[count++] = (uint8_t)(crc >> 8);
 
-        mb->ser.tx_cur = buf;
-        mb->ser.tx_count = count;
         mb->ser.tx_state = TX_XMIT;
         mb->port->serial_enable(mb->port_ctx, false, true);
+        if (mb->port->serial_send != NULL)
+        {
+            /* Buffered: the whole frame at once, done in rtu_on_tx_done. */
+            mb->ser.tx_count = 0;
+            if (!mb->port->serial_send(mb->port_ctx, buf, count))
+            {
+                mb->ser.tx_state = TX_IDLE;
+                mb->port->serial_enable(mb->port_ctx, true, false);
+                status = MB_EIO;
+            }
+        }
+        else
+        {
+            mb->ser.tx_cur = buf;
+            mb->ser.tx_count = count;
+        }
     }
     else
     {
@@ -181,15 +195,8 @@ static mb_err_t rtu_send(mb_t *mb, uint8_t address, uint8_t *pdu, uint16_t len)
     return status;
 }
 
-static bool rtu_on_rx(mb_t *mb)
+static void rtu_rx_byte(mb_t *mb, uint8_t byte)
 {
-    uint8_t byte = 0;
-
-    MB_ASSERT(mb->ser.tx_state == TX_IDLE);
-
-    /* Always read the character. */
-    (void)mb->port->serial_get_byte(mb->port_ctx, &byte);
-
     switch (mb->ser.rx_state)
     {
     case RX_INIT:
@@ -214,6 +221,23 @@ static bool rtu_on_rx(mb_t *mb)
             mb->ser.rx_state = RX_ERROR;
         }
         break;
+    }
+}
+
+static bool rtu_on_timer(mb_t *mb);
+
+static bool rtu_on_rx_bytes(mb_t *mb, const uint8_t *data, uint16_t len, bool end_of_frame)
+{
+    MB_ASSERT(mb->ser.tx_state == TX_IDLE);
+
+    for (uint16_t i = 0; i < len; i++)
+    {
+        rtu_rx_byte(mb, data[i]);
+    }
+    if (end_of_frame)
+    {
+        /* The port has seen the end of the frame: same as t3.5 expiring. */
+        return rtu_on_timer(mb);
     }
     /* Every character restarts t3.5. */
     mb->port->timer_enable(mb->port_ctx);
@@ -256,6 +280,17 @@ static bool rtu_on_tx_empty(mb_t *mb)
     return need_poll;
 }
 
+static bool rtu_on_tx_done(mb_t *mb)
+{
+    if (mb->ser.tx_state != TX_XMIT)
+    {
+        return false;
+    }
+    mb->ser.tx_state = TX_IDLE;
+    mb->port->serial_enable(mb->port_ctx, true, false);
+    return mb_port_post_event(mb, MB_EV_FRAME_SENT);
+}
+
 static bool rtu_on_timer(mb_t *mb)
 {
     bool need_poll = false;
@@ -289,8 +324,9 @@ const mb_transport_t mb_rtu_transport = {
     .close = rtu_close,
     .receive = rtu_receive,
     .send = rtu_send,
-    .on_rx = rtu_on_rx,
+    .on_rx_bytes = rtu_on_rx_bytes,
     .on_tx_empty = rtu_on_tx_empty,
+    .on_tx_done = rtu_on_tx_done,
     .on_timer = rtu_on_timer,
 };
 

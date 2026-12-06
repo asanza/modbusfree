@@ -25,6 +25,11 @@ UNRELEASED modbusfree 2.0.0
   - FEATURES (ALL) : One public header, modbusfree.h. All settings are CMake
       options written to a generated modbusfree_config.h; builds without
       CMake copy modbusfree_config.example.h instead.
+  - FEATURES (SER) : Buffered serial I/O for DMA and FIFO UARTs: optional
+      serial_send with mb_port_on_tx_done, and mb_port_on_rx_bytes /
+      mb_port_on_rx_frame to deliver received data in blocks.
+  - FEATURES (ALL) : mb_port_ops_t only contains the functions of the
+      enabled transports.
   - FEATURES (ALL) : C99, no dynamic allocation, clean with -Wconversion.
   - FEATURES (ALL) : CMake build with install/find_package support, an
       arm-none-eabi toolchain file, CI, and 400+ Unity tests run under

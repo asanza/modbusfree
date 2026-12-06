@@ -50,6 +50,27 @@ static bool serial_put_byte(void *ctx, uint8_t byte)
     return true;
 }
 
+static bool serial_send(void *ctx, const uint8_t *data, uint16_t len)
+{
+    fake_port_t *fp = FP(ctx);
+    TEST_ASSERT_TRUE_MESSAGE(fp->tx_en, "serial_send with transmitter disabled");
+    TEST_ASSERT_FALSE_MESSAGE(fp->tx_busy, "serial_send while a block is in flight");
+    TEST_ASSERT_TRUE(len > 0 && fp->txlen + len <= sizeof(fp->tx));
+    fp->send_calls++;
+    if (fp->fail_send)
+    {
+        return false;
+    }
+    memcpy(&fp->tx[fp->txlen], data, len);
+    fp->txlen += len;
+    if (len > fp->max_send_len)
+    {
+        fp->max_send_len = len;
+    }
+    fp->tx_busy = true;
+    return true;
+}
+
 static bool timer_init(void *ctx, uint16_t timeout_50us)
 {
     FP(ctx)->timeout_50us = timeout_50us;
@@ -189,15 +210,47 @@ const mb_port_ops_t fake_ops_events = {
     .exit_critical = exit_critical,
 };
 
+const mb_port_ops_t fake_ops_buffered = {
+    .serial_init = serial_init,
+    .serial_close = serial_close,
+    .serial_enable = serial_enable,
+    .serial_send = serial_send,
+    .timer_init = timer_init,
+    .timer_close = timer_close,
+    .timer_enable = timer_enable,
+    .timer_disable = timer_disable,
+    .delay_ms = delay_ms,
+    .tcp_init = tcp_init,
+    .tcp_close = tcp_close,
+    .tcp_disable = tcp_disable,
+    .tcp_get_request = tcp_get_request,
+    .tcp_send_response = tcp_send_response,
+    .enter_critical = enter_critical,
+    .exit_critical = exit_critical,
+};
+
+#ifdef H_BUFFERED_IO
+#define BUFFERED_DEFAULT true
+#else
+#define BUFFERED_DEFAULT false
+#endif
+
 void fake_reset(fake_port_t *fp, mb_t *mb, bool port_events)
 {
     memset(fp, 0, sizeof(*fp));
     fp->mb = mb;
     fp->port_events = port_events;
+    fp->buffered = BUFFERED_DEFAULT;
+    fp->rx_chunk = 5; /* splits frames at odd places */
 }
 
 const mb_port_ops_t *fake_ops_for(const fake_port_t *fp)
 {
+    if (fp->buffered)
+    {
+        TEST_ASSERT_FALSE_MESSAGE(fp->port_events, "no buffered table with port events");
+        return &fake_ops_buffered;
+    }
     return fp->port_events ? &fake_ops_events : &fake_ops;
 }
 
@@ -209,6 +262,19 @@ static void assert_no_critical(const fake_port_t *fp)
 void fake_rx(fake_port_t *fp, const uint8_t *data, size_t len)
 {
     assert_no_critical(fp);
+    if (fp->buffered)
+    {
+        size_t chunk = fp->rx_chunk != 0 ? fp->rx_chunk : len;
+        for (size_t i = 0; i < len; i += chunk)
+        {
+            size_t n = len - i < chunk ? len - i : chunk;
+            if (fp->rx_en)
+            {
+                (void)mb_port_on_rx_bytes(fp->mb, &data[i], (uint16_t)n);
+            }
+        }
+        return;
+    }
     for (size_t i = 0; i < len; i++)
     {
         fp->rx_byte = data[i];
@@ -218,6 +284,15 @@ void fake_rx(fake_port_t *fp, const uint8_t *data, size_t len)
             (void)mb_port_on_rx(fp->mb);
             fp->in_rx_isr = false;
         }
+    }
+}
+
+void fake_rx_frame(fake_port_t *fp, const uint8_t *data, size_t len)
+{
+    assert_no_critical(fp);
+    if (fp->rx_en)
+    {
+        (void)mb_port_on_rx_frame(fp->mb, data, (uint16_t)len);
     }
 }
 
@@ -252,7 +327,17 @@ int fake_run(fake_port_t *fp)
             }
             progressed = true;
         }
-        if (fp->tx_en)
+        if (fp->buffered)
+        {
+            if (fp->tx_busy)
+            {
+                /* The block has left the transmitter. */
+                fp->tx_busy = false;
+                (void)mb_port_on_tx_done(fp->mb);
+                progressed = true;
+            }
+        }
+        else if (fp->tx_en)
         {
             (void)mb_port_on_tx_empty(fp->mb);
             progressed = true;

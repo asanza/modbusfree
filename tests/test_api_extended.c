@@ -142,9 +142,8 @@ static void test_required_port_functions(void)
 {
     /* Each of these is required for serial modes. */
     size_t offsets[] = {
-        offsetof(mb_port_ops_t, serial_init),     offsetof(mb_port_ops_t, serial_enable),
-        offsetof(mb_port_ops_t, serial_get_byte), offsetof(mb_port_ops_t, serial_put_byte),
-        offsetof(mb_port_ops_t, timer_init),      offsetof(mb_port_ops_t, timer_enable),
+        offsetof(mb_port_ops_t, serial_init),   offsetof(mb_port_ops_t, serial_enable),
+        offsetof(mb_port_ops_t, timer_init),    offsetof(mb_port_ops_t, timer_enable),
         offsetof(mb_port_ops_t, timer_disable),
     };
     for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++)
@@ -170,6 +169,26 @@ static void test_required_port_functions(void)
         memset((char *)&ops + tcp_offsets[i], 0, sizeof(void (*)(void)));
         TEST_ASSERT_EQUAL(MB_EINVAL, mb_init(&mb, &cfg));
     }
+}
+
+static void test_transmit_function_required(void)
+{
+    /* serial_put_byte or serial_send, at least one of them */
+    ops = fake_ops;
+    ops.serial_put_byte = NULL;
+    TEST_ASSERT_EQUAL(MB_EINVAL, mb_init(&mb, &cfg));
+    ops.serial_send = fake_ops_buffered.serial_send;
+    TEST_ASSERT_EQUAL(MB_OK, mb_init(&mb, &cfg));
+    ops = fake_ops_buffered;
+    ops.serial_put_byte = fake_ops.serial_put_byte;
+    TEST_ASSERT_EQUAL(MB_OK, mb_init(&mb, &cfg));
+
+    /* serial_get_byte is only needed by mb_port_on_rx */
+    ops = fake_ops;
+    ops.serial_get_byte = NULL;
+    TEST_ASSERT_EQUAL(MB_OK, mb_init(&mb, &cfg));
+    TEST_ASSERT_EQUAL(MB_OK, mb_enable(&mb));
+    TEST_ASSERT_FALSE(mb_port_on_rx(&mb));
 }
 
 static void test_optional_port_functions(void)
@@ -494,6 +513,7 @@ int main(void)
     RUN_TEST(test_serial_parameters_are_checked);
     RUN_TEST(test_stop_bits_default_to_one);
     RUN_TEST(test_required_port_functions);
+    RUN_TEST(test_transmit_function_required);
     RUN_TEST(test_optional_port_functions);
     RUN_TEST(test_event_functions_come_in_pairs);
     RUN_TEST(test_tx_delay_requires_delay_function);

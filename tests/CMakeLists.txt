@@ -38,8 +38,10 @@ set(SUPPORT_SOURCES
     support/model.c support/frames.c support/fake_port.c
     support/harness_common.c support/harness.c)
 
-# Two flavours of the harness: built-in event slot and port event queue.
-foreach(flavour builtin portev)
+# Three flavours of the harness: built-in event slot, port event queue, and
+# buffered serial I/O (serial_send / mb_port_on_rx_bytes).
+set(MBF_FLAVOURS builtin portev bufio)
+foreach(flavour ${MBF_FLAVOURS})
     add_library(mbf_test_support_${flavour} STATIC ${SUPPORT_SOURCES})
     target_include_directories(mbf_test_support_${flavour} PUBLIC support)
     target_link_libraries(mbf_test_support_${flavour} PUBLIC mbf_test_core unity)
@@ -47,11 +49,12 @@ foreach(flavour builtin portev)
     target_compile_options(mbf_test_support_${flavour} PRIVATE -Wall -Wextra)
 endforeach()
 target_compile_definitions(mbf_test_support_portev PUBLIC H_PORT_EVENTS)
+target_compile_definitions(mbf_test_support_bufio PUBLIC H_BUFFERED_IO)
 
 file(GLOB TEST_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/test_*.c)
 foreach(src ${TEST_SOURCES})
     get_filename_component(name ${src} NAME_WE)
-    foreach(flavour builtin portev)
+    foreach(flavour ${MBF_FLAVOURS})
         set(exe ${name}_${flavour})
         add_executable(${exe} ${src})
         target_link_libraries(${exe} PRIVATE mbf_test_support_${flavour})

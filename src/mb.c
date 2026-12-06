@@ -95,9 +95,9 @@ typedef char mb_handler_table_too_small[DEFAULT_HANDLER_COUNT <= MB_FUNC_HANDLER
 #if MB_RTU_ENABLED || MB_ASCII_ENABLED
 static bool serial_ops_complete(const mb_port_ops_t *p)
 {
-    return p->serial_init != NULL && p->serial_enable != NULL && p->serial_get_byte != NULL &&
-           p->serial_put_byte != NULL && p->timer_init != NULL && p->timer_enable != NULL &&
-           p->timer_disable != NULL;
+    return p->serial_init != NULL && p->serial_enable != NULL &&
+           (p->serial_put_byte != NULL || p->serial_send != NULL) && p->timer_init != NULL &&
+           p->timer_enable != NULL && p->timer_disable != NULL;
 }
 #endif
 
@@ -432,20 +432,53 @@ void *mb_get_user(const mb_t *mb)
 #if MB_RTU_ENABLED || MB_ASCII_ENABLED
 bool mb_port_on_rx(mb_t *mb)
 {
-    if (mb->transport == NULL || mb->transport->on_rx == NULL)
+    if (mb->transport == NULL || mb->transport->on_rx_bytes == NULL ||
+        mb->port->serial_get_byte == NULL)
     {
         return false;
     }
-    return mb->transport->on_rx(mb);
+    uint8_t byte = 0;
+    /* Always read the character, even if it is going to be dropped. */
+    (void)mb->port->serial_get_byte(mb->port_ctx, &byte);
+    return mb->transport->on_rx_bytes(mb, &byte, 1, false);
+}
+
+bool mb_port_on_rx_bytes(mb_t *mb, const uint8_t *data, uint16_t len)
+{
+    if (mb->transport == NULL || mb->transport->on_rx_bytes == NULL || data == NULL || len == 0)
+    {
+        return false;
+    }
+    return mb->transport->on_rx_bytes(mb, data, len, false);
+}
+
+bool mb_port_on_rx_frame(mb_t *mb, const uint8_t *data, uint16_t len)
+{
+    if (mb->transport == NULL || mb->transport->on_rx_bytes == NULL || (data == NULL && len != 0))
+    {
+        return false;
+    }
+    return mb->transport->on_rx_bytes(mb, data, len, true);
 }
 
 bool mb_port_on_tx_empty(mb_t *mb)
 {
-    if (mb->transport == NULL || mb->transport->on_tx_empty == NULL)
+    /* Byte mode only: a port with serial_send reports mb_port_on_tx_done. */
+    if (mb->transport == NULL || mb->transport->on_tx_empty == NULL ||
+        mb->port->serial_send != NULL)
     {
         return false;
     }
     return mb->transport->on_tx_empty(mb);
+}
+
+bool mb_port_on_tx_done(mb_t *mb)
+{
+    if (mb->transport == NULL || mb->transport->on_tx_done == NULL || mb->port->serial_send == NULL)
+    {
+        return false;
+    }
+    return mb->transport->on_tx_done(mb);
 }
 
 bool mb_port_on_timer(mb_t *mb)

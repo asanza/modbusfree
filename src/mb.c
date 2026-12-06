@@ -92,17 +92,21 @@ typedef char mb_handler_table_too_small[DEFAULT_HANDLER_COUNT <= MB_FUNC_HANDLER
 
 /* ------------------------------- helpers ------------------------------- */
 
+#if MB_RTU_ENABLED || MB_ASCII_ENABLED
 static bool serial_ops_complete(const mb_port_ops_t *p)
 {
     return p->serial_init != NULL && p->serial_enable != NULL && p->serial_get_byte != NULL &&
            p->serial_put_byte != NULL && p->timer_init != NULL && p->timer_enable != NULL &&
            p->timer_disable != NULL;
 }
+#endif
 
+#if MB_TCP_ENABLED
 static bool tcp_ops_complete(const mb_port_ops_t *p)
 {
     return p->tcp_init != NULL && p->tcp_get_request != NULL && p->tcp_send_response != NULL;
 }
+#endif
 
 static bool get_event(mb_t *mb, mb_event_t *event)
 {
@@ -182,19 +186,21 @@ mb_err_t mb_init(mb_t *mb, const mb_config_t *config)
         return MB_EINVAL;
     }
 
-    if (serial)
-    {
-        if (config->slave_address < MB_ADDRESS_MIN || config->slave_address > MB_ADDRESS_MAX ||
-            config->baud_rate == 0 || config->parity > MB_PAR_EVEN || config->stop_bits > 2 ||
-            !serial_ops_complete(port) || (config->tx_delay_ms != 0 && port->delay_ms == NULL))
-        {
-            return MB_EINVAL;
-        }
-    }
-    else if (!tcp_ops_complete(port))
+#if MB_RTU_ENABLED || MB_ASCII_ENABLED
+    if (serial &&
+        (config->slave_address < MB_ADDRESS_MIN || config->slave_address > MB_ADDRESS_MAX ||
+         config->baud_rate == 0 || config->parity > MB_PAR_EVEN || config->stop_bits > 2 ||
+         !serial_ops_complete(port) || (config->tx_delay_ms != 0 && port->delay_ms == NULL)))
     {
         return MB_EINVAL;
     }
+#endif
+#if MB_TCP_ENABLED
+    if (!serial && !tcp_ops_complete(port))
+    {
+        return MB_EINVAL;
+    }
+#endif
 
     mb->port = port;
     mb->port_ctx = config->port_ctx;
@@ -306,10 +312,12 @@ static mb_err_t execute(mb_t *mb)
         pdu[len++] = (uint8_t)(function_code | MB_FUNC_ERROR);
         pdu[len++] = (uint8_t)exception;
     }
+#if MB_RTU_ENABLED || MB_ASCII_ENABLED
     if (mb->tx_delay_ms != 0)
     {
         mb->port->delay_ms(mb->port_ctx, mb->tx_delay_ms);
     }
+#endif
     return mb->transport->send(mb, mb->address, pdu, len);
 }
 
@@ -421,6 +429,7 @@ void *mb_get_user(const mb_t *mb)
 
 /* ------------------------------ port entry ----------------------------- */
 
+#if MB_RTU_ENABLED || MB_ASCII_ENABLED
 bool mb_port_on_rx(mb_t *mb)
 {
     if (mb->transport == NULL || mb->transport->on_rx == NULL)
@@ -447,6 +456,7 @@ bool mb_port_on_timer(mb_t *mb)
     }
     return mb->transport->on_timer(mb);
 }
+#endif
 
 bool mb_port_post_event(mb_t *mb, mb_event_t event)
 {

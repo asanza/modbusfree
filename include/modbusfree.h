@@ -202,11 +202,12 @@ typedef enum
 /**
  * Port operations. Every function gets the `port_ctx` given in mb_config_t.
  *
- * Functions marked "serial" are needed for RTU and ASCII, those marked "TCP"
- * for Modbus TCP. Entries marked optional may be NULL.
+ * The serial functions exist only when RTU or ASCII is enabled, the TCP
+ * functions only when TCP is enabled. Entries marked optional may be NULL.
  */
 typedef struct mb_port_ops
 {
+#if MB_RTU_ENABLED || MB_ASCII_ENABLED
     /* ------------------------------ serial ------------------------------ */
 
     /** Configures the UART. RTU uses 8 data bits, ASCII 7. Return false on
@@ -246,7 +247,9 @@ typedef struct mb_port_ops
     /** Optional. Blocks for `ms` milliseconds. Required if
      * mb_config_t.tx_delay_ms is not zero. */
     void (*delay_ms)(void *ctx, uint16_t ms);
+#endif
 
+#if MB_TCP_ENABLED
     /* ------------------------------- TCP -------------------------------- */
 
     /** Starts listening on `tcp_port`. Return false on failure. When a
@@ -266,6 +269,7 @@ typedef struct mb_port_ops
 
     /** Sends a response ADU. */
     bool (*tcp_send_response)(void *ctx, const uint8_t *adu, uint16_t len);
+#endif
 
     /* ------------------------------ events ------------------------------ */
 
@@ -287,6 +291,7 @@ typedef struct mb_port_ops
 
 /* --------------------------- port -> stack ---------------------------- */
 
+#if MB_RTU_ENABLED || MB_ASCII_ENABLED
 /** A character has been received. Returns true if an event was posted (an
  * RTOS port may want to request a context switch). */
 bool mb_port_on_rx(mb_t *mb);
@@ -296,6 +301,7 @@ bool mb_port_on_tx_empty(mb_t *mb);
 
 /** The timer has expired. */
 bool mb_port_on_timer(mb_t *mb);
+#endif
 
 /** Posts an event, e.g. MB_EV_FRAME_RECEIVED from a TCP port. */
 bool mb_port_post_event(mb_t *mb, mb_event_t event);

@@ -10,6 +10,7 @@
 
 #include <stdio.h>
 
+#if MB_RTU_ENABLED || MB_ASCII_ENABLED
 static bool ok_init(void *ctx, uint32_t baud, uint8_t bits, mb_parity_t parity, uint8_t stop)
 {
     (void)ctx;
@@ -47,6 +48,9 @@ static void timer_noop(void *ctx)
 {
     (void)ctx;
 }
+#endif
+
+#if MB_TCP_ENABLED
 static bool tcp_init(void *ctx, uint16_t port)
 {
     (void)ctx;
@@ -67,8 +71,10 @@ static bool tcp_send(void *ctx, const uint8_t *adu, uint16_t len)
     (void)len;
     return true;
 }
+#endif
 
 static const mb_port_ops_t ops = {
+#if MB_RTU_ENABLED || MB_ASCII_ENABLED
     .serial_init = ok_init,
     .serial_enable = enable,
     .serial_get_byte = get_byte,
@@ -76,10 +82,25 @@ static const mb_port_ops_t ops = {
     .timer_init = timer_init,
     .timer_enable = timer_noop,
     .timer_disable = timer_noop,
+#endif
+#if MB_TCP_ENABLED
     .tcp_init = tcp_init,
     .tcp_get_request = tcp_get,
     .tcp_send_response = tcp_send,
+#endif
 };
+
+/* The port table only holds the functions of the enabled transports. */
+#define SERIAL_OPS 10
+#define TCP_OPS 5
+#define COMMON_OPS 4
+typedef char ops_table_has_only_enabled_transports
+    [sizeof(mb_port_ops_t) ==
+             sizeof(void (*)(void)) *
+                 (COMMON_OPS + ((MB_RTU_ENABLED || MB_ASCII_ENABLED) ? SERIAL_OPS : 0) +
+                  (MB_TCP_ENABLED ? TCP_OPS : 0))
+         ? 1
+         : -1];
 
 static int check_mode(mb_mode_t mode)
 {
@@ -96,8 +117,10 @@ static int check_mode(mb_mode_t mode)
     }
     for (int i = 0; i < 3; i++)
     {
+#if MB_RTU_ENABLED || MB_ASCII_ENABLED
         (void)mb_port_on_rx(&mb);
         (void)mb_port_on_timer(&mb);
+#endif
         (void)mb_poll(&mb);
     }
     (void)mb_set_slave_id(&mb, 1, true, NULL, 0);

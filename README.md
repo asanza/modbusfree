@@ -1,33 +1,255 @@
-This project sees little-to-no activity from the original creators, yet it seems it is still very popular. Let's try a more open and courageous way forward - everyone is welcomed to participate, create PRs, and contribute in any way. The PRs will be merged if properly justified and no pushback from community. It's understood that bugs and errors may enter the codebase with this approach, hence the last version 1.6.0 Christian Walter is the latest official release. You will therefore always have the option to decide to use either `master` or `1.6.0`
+# modbusfree
 
-# FreeModbus Library
+modbusfree is a Modbus server (slave) stack for embedded systems. It
+implements the Modbus Application Protocol over serial line (RTU and ASCII)
+and over TCP/IP.
 
-## Introduction
+It descends from [FreeModbus](https://www.embedded-solutions.at/en/freemodbus/)
+by Christian Walter, and version 2.0 is a clean break from it:
 
-FreeModbus is a Modbus ASCII/RTU and Modbus TCP implementation for embedded systems. It provides an implementation of the Modbus Application Protocol v1.1a and supports both the RTU and ASCII transmission modes as defined in the Modbus over serial line specification 1.0.
+- **Multiple instances.** Every stack is an `mb_t` that you allocate. Run several
+  serial buses, a TCP server, or both, in one firmware.
+- **No global state.** The hardware layer is a table of function pointers with
+  a context pointer, so one driver can serve several UARTs.
+- **One header.** Applications and ports include `<modbusfree.h>` and nothing
+  else.
+- **Configured with CMake options**, or with a single config file for builds
+  without CMake.
+- **C99, no dynamic allocation**, no compiler extensions. Clean with
+  `-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion`.
+- **Tested.** More than 400 Unity test cases check the wire behaviour of every
+  function code in all three transports, plus parsing, timing, error handling
+  and fault injection. They run under AddressSanitizer and UndefinedBehaviorSanitizer.
+- Bugs from FreeModbus 1.x are fixed (see [Changelog.txt](Changelog.txt)).
+  Valid requests get the same answers as in FreeModbus 1.x.
 
-## Documentation
+## Building
 
-Complete documentation of the original FreeModbus implementation can be found in the `doc/html` directory.
+```sh
+cmake -S . -B build -G Ninja
+cmake --build build
+ctest --test-dir build          # host builds only
+```
+
+In your project:
+
+```cmake
+add_subdirectory(modbusfree)            # or FetchContent, or find_package(modbusfree 2)
+target_link_libraries(app PRIVATE modbusfree::modbusfree)
+```
+
+Cross-compiling for Cortex-M:
+
+```sh
+cmake -S . -B build-arm -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi.cmake \
+      -DMODBUSFREE_CPU_FLAGS="-mcpu=cortex-m4 -mthumb"
+```
+
+The library compiles to about 2.9 KB (TCP only), 3.5 KB (RTU only) or 4.7 KB
+(all transports) of Cortex-M4 code at `-Os`. One instance (`sizeof(mb_t)`)
+takes 468 bytes with the default configuration, mostly the 256-byte serial
+frame buffer, or 200 bytes in a TCP-only build.
+
+## Configuration
+
+Everything is a CMake option. The build writes the values into a generated
+`modbusfree_config.h`, which is installed next to `modbusfree.h`, so the
+library and the code using it always agree on the layout of `mb_t`.
+
+| Option | Default | |
+|---|---|---|
+| `MODBUSFREE_RTU`, `MODBUSFREE_ASCII`, `MODBUSFREE_TCP` | `ON`, `ON`, `OFF` | Transports |
+| `MODBUSFREE_FUNC_FC01` … `MODBUSFREE_FUNC_FC23` | `ON` (FC20 and FC21 `OFF`) | Built-in function codes 01, 02, 03, 04, 05, 06, 15, 16, 17, 20, 21, 23 |
+| `MODBUSFREE_HANDLERS_MAX` | 16 | Function handler table size per instance (1..127) |
+| `MODBUSFREE_SLAVE_ID_SIZE` | 32 | Report Slave ID buffer per instance (2..251) |
+| `MODBUSFREE_ASCII_TIMEOUT_SEC` | 1 | ASCII character timeout (1..3 s) |
+| `MODBUSFREE_RTU_TX_COMPLETE_EMPTY` | `OFF` | Turn on if your UART interrupt means "transmission complete" rather than "transmit register empty" |
+| `MODBUSFREE_ASSERT` | `ON` | Internal consistency checks with `assert()` |
+| `MODBUSFREE_BUILD_TESTS` | top level, not cross-compiling | Unity tests (fetched on configure) |
+| `MODBUSFREE_WARNINGS_AS_ERRORS` | `OFF` | `-Werror` |
+| `MODBUSFREE_INSTALL` | top level | Install rules |
+
+**Without CMake** (Keil, IAR, MPLAB, a plain Makefile): copy
+[`include/modbusfree_config.example.h`](include/modbusfree_config.example.h)
+to `modbusfree_config.h` somewhere on your include path, edit it, and compile
+the files in `src/` with `include/` on the include path. The example lists
+every option with its default and the matching CMake option. CMake generates
+its config from the same file, so the two cannot drift apart.
+
+## Using the stack
+
+```c
+#include <modbusfree.h>
+
+static uint16_t holding[100];
+
+/* Addresses start at 1: protocol address 0 is passed as 1. */
+static mb_err_t on_holding(void *user, uint8_t *buf, uint16_t address, uint16_t count,
+                           mb_reg_mode_t mode)
+{
+    uint16_t *regs = user;
+    if (address < 1 || address - 1 + count > 100)
+    {
+        return MB_ENOREG; /* sent as "illegal data address" */
+    }
+    for (uint16_t i = 0; i < count; i++, buf += 2)
+    {
+        uint16_t *r = &regs[address - 1 + i];
+        if (mode == MB_REG_READ)
+        {
+            buf[0] = (uint8_t)(*r >> 8);
+            buf[1] = (uint8_t)*r;
+        }
+        else
+        {
+            *r = (uint16_t)(buf[0] << 8 | buf[1]);
+        }
+    }
+    return MB_OK;
+}
+
+static const mb_callbacks_t callbacks = {.holding = on_holding};
+static mb_t bus1;
+
+int main(void)
+{
+    mb_config_t cfg = {
+        .mode = MB_MODE_RTU,
+        .port = &uart_port_ops,   /* your port, see below */
+        .port_ctx = &uart1,
+        .callbacks = &callbacks,
+        .user = holding,
+        .slave_address = 10,
+        .baud_rate = 19200,
+        .parity = MB_PAR_EVEN,
+    };
+    if (mb_init(&bus1, &cfg) != MB_OK || mb_enable(&bus1) != MB_OK)
+    {
+        error();
+    }
+    for (;;)
+    {
+        (void)mb_poll(&bus1);
+    }
+}
+```
+
+If a callback is not set (`NULL`), its function codes answer "illegal
+function". Callback errors map to exceptions:
+
+- `MB_ENOREG` → illegal data address;
+- `MB_ETIMEDOUT` → slave busy;
+- anything else → slave device failure.
+
+Registers are big endian in `buf`. Coils and discrete inputs are packed eight
+per byte, with the lowest address in the least significant bit.
+
+A second bus is a second `mb_t` with its own `port_ctx`, callbacks and slave
+address. Instances share nothing.
+
+Other API calls:
+
+- `mb_register_handler(mb, fc, handler)` adds or replaces a function code
+  handler on one instance, and `NULL` removes it. The built-in handlers
+  (`mb_func_*`) are public, so you can wrap them.
+- `mb_set_slave_id(mb, id, running, data, len)` sets the Report Slave ID (FC17)
+  answer.
+- `mb_disable()` and `mb_close()` stop the instance and release the port.
+- `mb_event_pending()` tells a bare-metal main loop whether it may sleep.
+
+## Porting
+
+A port is an `mb_port_ops_t` table, usually `const`, plus calls from your
+interrupt handlers into the stack. Every function receives the `port_ctx` from
+the configuration. The port interface section of
+[`modbusfree.h`](include/modbusfree.h) documents the full contract.
+
+**Serial (RTU and ASCII):**
+
+| Operation | |
+|---|---|
+| `serial_init(ctx, baud, data_bits, parity, stop_bits)` | Configure the UART (8 data bits for RTU, 7 for ASCII) |
+| `serial_enable(ctx, rx, tx)` | Enable or disable the receive and transmit-empty interrupts |
+| `serial_get_byte` / `serial_put_byte` | Read or write the data register |
+| `timer_init(ctx, timeout_50us)` | Prepare a one-shot timer in 50 µs ticks |
+| `timer_enable` / `timer_disable` | Start (or restart) or stop the timer |
+| `serial_close`, `timer_close` | Optional, called by `mb_close()` |
+| `delay_ms` | Optional, needed if `tx_delay_ms` is set |
+
+From your interrupt handlers, call:
+
+```c
+void USART1_IRQHandler(void)
+{
+    if (rx_not_empty) mb_port_on_rx(&bus1);        /* stack calls serial_get_byte */
+    if (tx_empty)     mb_port_on_tx_empty(&bus1);  /* stack calls serial_put_byte */
+}
+void TIM2_IRQHandler(void)
+{
+    clear_flag();
+    mb_port_on_timer(&bus1);
+}
+```
+
+Each returns `true` when an event was posted, so an RTOS port can request a
+context switch.
+
+**TCP:**
+1. `tcp_init(ctx, port)` starts listening.
+2. When a complete request ADU has arrived, call
+   `mb_port_post_event(mb, MB_EV_FRAME_RECEIVED)`.
+3. `mb_poll()` then fetches the request with `tcp_get_request()` and builds
+   the response in place, so the buffer must hold 260 bytes.
+4. The stack passes the response to `tcp_send_response()`.
+
+**Events and critical sections:**
+- By default, each instance has a one-slot event store that a main loop polls.
+- With an RTOS, provide `event_post` and `event_get` (for example a queue that
+  `event_get` blocks on) and run `mb_poll()` in a task.
+- Provide `enter_critical` and `exit_critical` to mask the instance's
+  interrupts while the stack changes shared state.
+
+## Migrating from FreeModbus 1.x
+
+| FreeModbus 1.x | modbusfree 2.0 |
+|---|---|
+| `#include "mb.h"`, `port.h`, `mbconfig.h` | `#include <modbusfree.h>`; settings are CMake options or `modbusfree_config.h` |
+| `eMBInit(mode, addr, port, baud, parity)`, `eMBTCPInit(port)` | `mb_init(&mb, &cfg)` |
+| `eMBEnable`, `eMBDisable`, `eMBClose`, `eMBPoll` | `mb_enable`, `mb_disable`, `mb_close`, `mb_poll`, all taking `mb_t *` |
+| `eMBSetSlaveID` | `mb_set_slave_id` |
+| `eMBRegisterCB(fc, handler)` | `mb_register_handler(mb, fc, handler)`; handlers get `mb_t *` |
+| global `eMBRegInputCB`, `eMBRegHoldingCB`, `eMBRegCoilsCB`, `eMBRegDiscreteCB` | `mb_callbacks_t` members with a `user` pointer (addresses are still 1-based) |
+| `xMBPortSerialInit`, `vMBPortSerialEnable`, `xMBPortSerialGetByte`, ... | `mb_port_ops_t` members |
+| `pxMBFrameCBByteReceived()`, `pxMBFrameCBTransmitterEmpty()`, `pxMBPortCBTimerExpired()` | `mb_port_on_rx(mb)`, `mb_port_on_tx_empty(mb)`, `mb_port_on_timer(mb)` |
+| `xMBPortEventPost`, `xMBPortEventGet` | built in, or `event_post` / `event_get` ops |
+| `ENTER_CRITICAL_SECTION`, `EXIT_CRITICAL_SECTION` | `enter_critical` / `exit_critical` ops |
+| `MB_ASCII_TIMEOUT_WAIT_BEFORE_SEND_MS`, `MB_RTU_TIMEOUT_WAIT_BEFORE_SEND_MS` | `mb_config_t.tx_delay_ms` |
+| `eMBErrorCode` values `MB_ENOERR`, ... | `mb_err_t` values `MB_OK`, ... (same numbering) |
+
+## Tests
+
+The tests in [`tests/`](tests) drive the stack through a simulated port, one
+byte at a time.
+- **Two event flavours:** each test file is built twice, once with the built-in
+  event slot and once with a port-provided event queue.
+- **Reduced configurations:** the `config_*` checks build the stack with
+  single transports, no functions, small tables and so on. One of them builds
+  from the example config, the way a non-CMake project does.
+- **Pinned to FreeModbus:** the behavioural suite was first run against
+  FreeModbus 1.6 to pin down its wire behaviour. Tests marked "Behaviour
+  change" cover the 1.x bugs fixed here.
 
 ## License
 
-FreeModbus uses a multi-license approach:
+modbusfree is licensed under the [Apache License 2.0](LICENSE).
 
-- **Core Protocol Stack** (in `modbus/` directory): BSD License
-- **Port Implementations** (in `demo/*/port/` directories): Generally LGPL License
-- **Demo Applications** (in `demo/*/` directories): Generally GPL License
-
-This licensing structure allows:
-- Using the core protocol stack in both open-source and proprietary applications (BSD)
-- Using the port implementations in proprietary applications with some restrictions (LGPL)
-- Using the demo applications only in GPL-compatible projects (GPL)
-
-Always check the license header in individual source files for specific licensing terms.
+It is derived from FreeModbus, Copyright (c) 2006-2018 Christian Walter, which
+is distributed under the [BSD 3-Clause license](LICENSES/BSD-3-Clause.txt).
+Files derived from FreeModbus keep that notice, and its terms continue to
+apply to the code that came from it. See [NOTICE](NOTICE).
 
 ## References
 
-- [Original FreeModbus project](https://www.embedded-solutions.at/en/freemodbus/)
+- [FreeModbus](https://www.embedded-solutions.at/en/freemodbus/), the original
+  project
 - [Modbus specifications](https://modbus.org/specs.php)
-
-

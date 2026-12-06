@@ -1,3 +1,61 @@
+UNRELEASED modbusfree 2.0.0
+ Notes: The project continues as modbusfree, a clean break from FreeModbus
+  1.x. The stack supports multiple instances, uses a new mb_ snake case API,
+  builds with CMake, and is covered by a Unity test suite. It is licensed
+  under Apache-2.0; code derived from FreeModbus keeps its BSD-3-Clause
+  notice (see NOTICE). Valid requests are answered as in 1.x; the changes in
+  behaviour are the bug fixes listed below. See README.md for a migration
+  table.
+
+ Detailed notes:
+  - FEATURES (ALL) : Multiple instances. All state lives in a caller
+      allocated mb_t; there are no globals.
+  - FEATURES (ALL) : Port layer is a table of function pointers with a
+      context pointer (mb_port_ops_t) instead of global functions and port.h.
+      Interrupt handlers call mb_port_on_rx/on_tx_empty/on_timer.
+  - FEATURES (ALL) : Data model callbacks (mb_callbacks_t) with a user
+      pointer instead of global eMBReg*CB functions. A NULL callback answers
+      "illegal function".
+  - FEATURES (ALL) : Built-in single-slot event store; ports only provide an
+      event queue if they want one (e.g. an RTOS queue).
+  - FEATURES (ALL) : Handler table per instance. Built-in handlers can be
+      replaced or removed, and are public.
+  - FEATURES (ALL) : Transmit delay is the runtime tx_delay_ms setting, for
+      RTU and ASCII alike (1.x applied the RTU delay only without ASCII).
+  - FEATURES (ALL) : One public header, modbusfree.h. All settings are CMake
+      options written to a generated modbusfree_config.h; builds without
+      CMake copy modbusfree_config.example.h instead.
+  - FEATURES (ALL) : C99, no dynamic allocation, clean with -Wconversion.
+  - FEATURES (ALL) : CMake build with install/find_package support, an
+      arm-none-eabi toolchain file, CI, and 400+ Unity tests run under
+      AddressSanitizer and UndefinedBehaviorSanitizer.
+  - FEATURES (ALL) : Removed all demos and ports, and the diagnostics stub
+      (mbfuncdiag.c).
+  - BUGS (FUNC)  : Read/write file record: the record count could overflow
+      16 bits, and the reference type was not checked.
+  - BUGS (FUNC)  : FC23 read/write registers: a request shorter than 10
+      bytes was echoed back instead of rejected, and the byte count was not
+      checked against the frame length (write values read past the frame).
+  - BUGS (FUNC)  : FC15 write coils: the byte count was not checked against
+      the frame length.
+  - BUGS (FUNC)  : Quantity limits follow the specification: FC01/FC02 accept
+      2000, FC04 accepts 125, FC16 accepts 123.
+  - BUGS (FUNC)  : Requests whose address range passes 0xFFFF are rejected
+      instead of wrapping around.
+  - BUGS (FUNC)  : FC17 report slave ID response includes the byte count.
+  - BUGS (FUNC)  : Registering a handler for a code that already has one
+      replaces it instead of adding a duplicate.
+  - BUGS (ASCII) : An invalid character, or CR not followed by LF, aborts the
+      frame. In 1.x the second case left the timer running and its expiry
+      hit an assert. Lowercase hex digits are accepted.
+  - BUGS (TCP)   : ADUs shorter than the MBAP header, or whose length field
+      does not match, are dropped.
+  - BUGS (TCP)   : A failed eMBTCPInit left the stack in a state where
+      eMBEnable crashed; mb_enable now fails.
+  - BUGS (UTILS) : xMBUtilSetBits/GetBits accessed one byte past the buffer.
+
+The entries below are the history of FreeModbus.
+
 2018-09-13 (REL_1_6_0) Christian Walter <cwalter@embedded-solutions.at>
  Notes: Changed licensing for mbfuncdisc.c. Updating licensing info
   and contact details in core stack.

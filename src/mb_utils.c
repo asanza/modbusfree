@@ -1,4 +1,12 @@
-/* 
+/*
+ * modbusfree: Modbus RTU/ASCII/TCP server stack for embedded systems.
+ *
+ * Copyright (c) 2026 Diego Asanza
+ * SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+ *
+ * Licensed under the Apache License, Version 2.0 (see LICENSE). This file is
+ * derived from FreeModbus, whose code remains under the following notice:
+ *
  * FreeModbus Libary: A portable Modbus implementation for Modbus ASCII/RTU.
  * Copyright (c) 2006-2018 Christian Walter <cwalter@embedded-solutions.at>
  * All rights reserved.
@@ -27,114 +35,43 @@
  *
  */
 
-/* ----------------------- System includes ----------------------------------*/
-#include "stdlib.h"
-#include "string.h"
+#include "mb_internal.h"
 
-/* ----------------------- Platform includes --------------------------------*/
-#include "port.h"
+#define BITS_PER_BYTE 8U
 
-/* ----------------------- Modbus includes ----------------------------------*/
-#include "mb.h"
-#include "mbproto.h"
-
-/* ----------------------- Defines ------------------------------------------*/
-#define BITS_UCHAR      8U
-
-/* ----------------------- Start implementation -----------------------------*/
-void
-xMBUtilSetBits( UCHAR * ucByteBuf, USHORT usBitOffset, UCHAR ucNBits,
-                UCHAR ucValue )
+void mb_util_set_bits(uint8_t *buf, uint16_t bit_offset, uint8_t nbits, uint8_t value)
 {
-    USHORT          usWordBuf;
-    USHORT          usMask;
-    USHORT          usByteOffset;
-    USHORT          usNPreBits;
-    USHORT          usValue = ucValue;
+    MB_ASSERT(nbits >= 1 && nbits <= 8);
 
-    assert( ucNBits <= 8 );
-    assert( ( size_t )BITS_UCHAR == sizeof( UCHAR ) * 8 );
+    uint16_t byte_offset = (uint16_t)(bit_offset / BITS_PER_BYTE);
+    unsigned shift = bit_offset % BITS_PER_BYTE;
+    unsigned mask = ((1U << nbits) - 1U) << shift;
+    unsigned bits = ((unsigned)value << shift) & mask;
 
-    /* Calculate byte offset for first byte containing the bit values starting
-     * at usBitOffset. */
-    usByteOffset = ( USHORT )( ( usBitOffset ) / BITS_UCHAR );
-
-    /* How many bits precede our bits to set. */
-    usNPreBits = ( USHORT )( usBitOffset - usByteOffset * BITS_UCHAR );
-
-    /* Move bit field into position over bits to set */
-    usValue <<= usNPreBits;
-
-    /* Prepare a mask for setting the new bits. */
-    usMask = ( USHORT )( ( 1 << ( USHORT ) ucNBits ) - 1 );
-    usMask <<= usBitOffset - usByteOffset * BITS_UCHAR;
-
-    /* copy bits into temporary storage. */
-    usWordBuf = ucByteBuf[usByteOffset];
-    usWordBuf |= ucByteBuf[usByteOffset + 1] << BITS_UCHAR;
-
-    /* Zero out bit field bits and then or value bits into them. */
-    usWordBuf = ( USHORT )( ( usWordBuf & ( ~usMask ) ) | usValue );
-
-    /* move bits back into storage */
-    ucByteBuf[usByteOffset] = ( UCHAR )( usWordBuf & 0xFF );
-    ucByteBuf[usByteOffset + 1] = ( UCHAR )( usWordBuf >> BITS_UCHAR );
-}
-
-UCHAR
-xMBUtilGetBits( UCHAR * ucByteBuf, USHORT usBitOffset, UCHAR ucNBits )
-{
-    USHORT          usWordBuf;
-    USHORT          usMask;
-    USHORT          usByteOffset;
-    USHORT          usNPreBits;
-
-    /* Calculate byte offset for first byte containing the bit values starting
-     * at usBitOffset. */
-    usByteOffset = ( USHORT )( ( usBitOffset ) / BITS_UCHAR );
-
-    /* How many bits precede our bits to set. */
-    usNPreBits = ( USHORT )( usBitOffset - usByteOffset * BITS_UCHAR );
-
-    /* Prepare a mask for setting the new bits. */
-    usMask = ( USHORT )( ( 1 << ( USHORT ) ucNBits ) - 1 );
-
-    /* copy bits into temporary storage. */
-    usWordBuf = ucByteBuf[usByteOffset];
-    usWordBuf |= ucByteBuf[usByteOffset + 1] << BITS_UCHAR;
-
-    /* throw away unneeded bits. */
-    usWordBuf >>= usNPreBits;
-
-    /* mask away bits above the requested bitfield. */
-    usWordBuf &= usMask;
-
-    return ( UCHAR ) usWordBuf;
-}
-
-eMBException
-prveMBError2Exception( eMBErrorCode eErrorCode )
-{
-    eMBException    eStatus;
-
-    switch ( eErrorCode )
+    /* The bits may span two bytes; only touch the second when they do. */
+    unsigned word = buf[byte_offset];
+    if (shift + nbits > BITS_PER_BYTE)
     {
-        case MB_ENOERR:
-            eStatus = MB_EX_NONE;
-            break;
-
-        case MB_ENOREG:
-            eStatus = MB_EX_ILLEGAL_DATA_ADDRESS;
-            break;
-
-        case MB_ETIMEDOUT:
-            eStatus = MB_EX_SLAVE_BUSY;
-            break;
-
-        default:
-            eStatus = MB_EX_SLAVE_DEVICE_FAILURE;
-            break;
+        word |= (unsigned)buf[byte_offset + 1] << BITS_PER_BYTE;
     }
+    word = (word & ~mask) | bits;
+    buf[byte_offset] = (uint8_t)(word & 0xFF);
+    if (shift + nbits > BITS_PER_BYTE)
+    {
+        buf[byte_offset + 1] = (uint8_t)(word >> BITS_PER_BYTE);
+    }
+}
 
-    return eStatus;
+uint8_t mb_util_get_bits(const uint8_t *buf, uint16_t bit_offset, uint8_t nbits)
+{
+    MB_ASSERT(nbits >= 1 && nbits <= 8);
+
+    uint16_t byte_offset = (uint16_t)(bit_offset / BITS_PER_BYTE);
+    unsigned shift = bit_offset % BITS_PER_BYTE;
+    unsigned word = buf[byte_offset];
+    if (shift + nbits > BITS_PER_BYTE)
+    {
+        word |= (unsigned)buf[byte_offset + 1] << BITS_PER_BYTE;
+    }
+    return (uint8_t)((word >> shift) & ((1U << nbits) - 1U));
 }

@@ -1,4 +1,12 @@
-/* 
+/*
+ * modbusfree: Modbus RTU/ASCII/TCP server stack for embedded systems.
+ *
+ * Copyright (c) 2026 Diego Asanza
+ * SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+ *
+ * Licensed under the Apache License, Version 2.0 (see LICENSE). This file is
+ * derived from FreeModbus, whose code remains under the following notice:
+ *
  * FreeModbus Libary: A portable Modbus implementation for Modbus ASCII/RTU.
  * Copyright (c) 2006-2018 Christian Walter <cwalter@embedded-solutions.at>
  * All rights reserved.
@@ -27,455 +35,430 @@
  *
  */
 
-/* ----------------------- System includes ----------------------------------*/
-#include "stdlib.h"
-#include "string.h"
+#include "mb_internal.h"
 
-/* ----------------------- Platform includes --------------------------------*/
-#include "port.h"
+#include <string.h>
 
-/* ----------------------- Modbus includes ----------------------------------*/
-#include "mb.h"
-#include "mbconfig.h"
-#include "mbframe.h"
-#include "mbproto.h"
-#include "mbfunc.h"
-
-#include "mbport.h"
-#if MB_RTU_ENABLED == 1
-#include "mbrtu.h"
-#endif
-#if MB_ASCII_ENABLED == 1
-#include "mbascii.h"
-#endif
-#if MB_TCP_ENABLED == 1
-#include "mbtcp.h"
-#endif
-
-#ifndef MB_PORT_HAS_CLOSE
-#define MB_PORT_HAS_CLOSE 0
-#endif
-
-/* ----------------------- Static variables ---------------------------------*/
-
-static UCHAR    ucMBAddress;
-static eMBMode  eMBCurrentMode;
-
-static enum
+/* Built-in handlers installed by mb_init(). */
+static const struct
 {
-    STATE_ENABLED,
-    STATE_DISABLED,
-    STATE_NOT_INITIALIZED
-} eMBState = STATE_NOT_INITIALIZED;
-
-/* Functions pointer which are initialized in eMBInit( ). Depending on the
- * mode (RTU or ASCII) the are set to the correct implementations.
- */
-static peMBFrameSend peMBFrameSendCur;
-static pvMBFrameStart pvMBFrameStartCur;
-static pvMBFrameStop pvMBFrameStopCur;
-static peMBFrameReceive peMBFrameReceiveCur;
-static pvMBFrameClose pvMBFrameCloseCur;
-
-/* Callback functions required by the porting layer. They are called when
- * an external event has happened which includes a timeout or the reception
- * or transmission of a character.
- */
-BOOL( *pxMBFrameCBByteReceived ) ( void );
-BOOL( *pxMBFrameCBTransmitterEmpty ) ( void );
-BOOL( *pxMBPortCBTimerExpired ) ( void );
-
-BOOL( *pxMBFrameCBReceiveFSMCur ) ( void );
-BOOL( *pxMBFrameCBTransmitFSMCur ) ( void );
-
-/* An array of Modbus functions handlers which associates Modbus function
- * codes with implementing functions.
- */
-static xMBFunctionHandler xFuncHandlers[MB_FUNC_HANDLERS_MAX] = {
-#if MB_FUNC_OTHER_REP_SLAVEID_ENABLED > 0
-    {MB_FUNC_OTHER_REPORT_SLAVEID, eMBFuncReportSlaveID},
+    uint8_t function_code;
+    mb_handler_t handler;
+} default_handlers[] = {
+#if MB_FUNC_OTHER_REP_SLAVEID_ENABLED
+    {MB_FUNC_OTHER_REPORT_SLAVEID, mb_func_report_slave_id},
 #endif
-#if MB_FUNC_READ_INPUT_ENABLED > 0
-    {MB_FUNC_READ_INPUT_REGISTER, eMBFuncReadInputRegister},
+#if MB_FUNC_READ_INPUT_ENABLED
+    {MB_FUNC_READ_INPUT_REGISTER, mb_func_read_input_registers},
 #endif
-#if MB_FUNC_READ_HOLDING_ENABLED > 0
-    {MB_FUNC_READ_HOLDING_REGISTER, eMBFuncReadHoldingRegister},
+#if MB_FUNC_READ_HOLDING_ENABLED
+    {MB_FUNC_READ_HOLDING_REGISTER, mb_func_read_holding_registers},
 #endif
-#if MB_FUNC_WRITE_MULTIPLE_HOLDING_ENABLED > 0
-    {MB_FUNC_WRITE_MULTIPLE_REGISTERS, eMBFuncWriteMultipleHoldingRegister},
+#if MB_FUNC_WRITE_MULTIPLE_HOLDING_ENABLED
+    {MB_FUNC_WRITE_MULTIPLE_REGISTERS, mb_func_write_multiple_holding_registers},
 #endif
-#if MB_FUNC_WRITE_HOLDING_ENABLED > 0
-    {MB_FUNC_WRITE_REGISTER, eMBFuncWriteHoldingRegister},
+#if MB_FUNC_WRITE_HOLDING_ENABLED
+    {MB_FUNC_WRITE_REGISTER, mb_func_write_holding_register},
 #endif
-#if MB_FUNC_READWRITE_HOLDING_ENABLED > 0
-    {MB_FUNC_READWRITE_MULTIPLE_REGISTERS, eMBFuncReadWriteMultipleHoldingRegister},
+#if MB_FUNC_READWRITE_HOLDING_ENABLED
+    {MB_FUNC_READWRITE_MULTIPLE_REGISTERS, mb_func_read_write_multiple_holding_registers},
 #endif
-#if MB_FUNC_READ_COILS_ENABLED > 0
-    {MB_FUNC_READ_COILS, eMBFuncReadCoils},
+#if MB_FUNC_READ_COILS_ENABLED
+    {MB_FUNC_READ_COILS, mb_func_read_coils},
 #endif
-#if MB_FUNC_WRITE_COIL_ENABLED > 0
-    {MB_FUNC_WRITE_SINGLE_COIL, eMBFuncWriteCoil},
+#if MB_FUNC_WRITE_COIL_ENABLED
+    {MB_FUNC_WRITE_SINGLE_COIL, mb_func_write_coil},
 #endif
-#if MB_FUNC_WRITE_MULTIPLE_COILS_ENABLED > 0
-    {MB_FUNC_WRITE_MULTIPLE_COILS, eMBFuncWriteMultipleCoils},
+#if MB_FUNC_WRITE_MULTIPLE_COILS_ENABLED
+    {MB_FUNC_WRITE_MULTIPLE_COILS, mb_func_write_multiple_coils},
 #endif
-#if MB_FUNC_READ_DISCRETE_INPUTS_ENABLED > 0
-    {MB_FUNC_READ_DISCRETE_INPUTS, eMBFuncReadDiscreteInputs},
+#if MB_FUNC_READ_DISCRETE_INPUTS_ENABLED
+    {MB_FUNC_READ_DISCRETE_INPUTS, mb_func_read_discrete_inputs},
 #endif
 #if MB_FUNC_WRITE_FILE_ENABLED
-    {MB_FUNC_WRITE_FILE_RECORD, eMBFuncWriteFileRecord},
+    {MB_FUNC_WRITE_FILE_RECORD, mb_func_write_file_record},
 #endif
 #if MB_FUNC_READ_FILE_ENABLED
-    {MB_FUNC_READ_FILE_RECORD, eMBFuncReadFileRecord},
+    {MB_FUNC_READ_FILE_RECORD, mb_func_read_file_record},
 #endif
+    /* keeps the array non-empty when every function is disabled */
+    {MB_FUNC_NONE, NULL},
 };
 
-/* ----------------------- Start implementation -----------------------------*/
-eMBErrorCode
-eMBInit( eMBMode eMode, UCHAR ucSlaveAddress, UCHAR ucPort, ULONG ulBaudRate, eMBParity eParity,
-         UCHAR ucStopBits )
+#define DEFAULT_HANDLER_COUNT (sizeof(default_handlers) / sizeof(default_handlers[0]) - 1)
+
+/* Compile-time check: MB_FUNC_HANDLERS_MAX must hold the built-in handlers. */
+typedef char mb_handler_table_too_small[DEFAULT_HANDLER_COUNT <= MB_FUNC_HANDLERS_MAX ? 1 : -1];
+
+/* ------------------------------- helpers ------------------------------- */
+
+static bool serial_ops_complete(const mb_port_ops_t *p)
 {
-    eMBErrorCode    eStatus = MB_ENOERR;
+    return p->serial_init != NULL && p->serial_enable != NULL && p->serial_get_byte != NULL &&
+           p->serial_put_byte != NULL && p->timer_init != NULL && p->timer_enable != NULL &&
+           p->timer_disable != NULL;
+}
 
-    /* check preconditions */
-    if( ( ucSlaveAddress == MB_ADDRESS_BROADCAST ) ||
-        ( ucSlaveAddress < MB_ADDRESS_MIN ) || ( ucSlaveAddress > MB_ADDRESS_MAX ) )
+static bool tcp_ops_complete(const mb_port_ops_t *p)
+{
+    return p->tcp_init != NULL && p->tcp_get_request != NULL && p->tcp_send_response != NULL;
+}
+
+static bool get_event(mb_t *mb, mb_event_t *event)
+{
+    if (mb->port->event_get != NULL)
     {
-        eStatus = MB_EINVAL;
+        return mb->port->event_get(mb->port_ctx, event);
     }
-    else
+    bool pending;
+    mb_enter_critical(mb);
+    pending = mb->ev_pending;
+    if (pending)
     {
-        ucMBAddress = ucSlaveAddress;
+        *event = (mb_event_t)mb->ev;
+        mb->ev_pending = false;
+    }
+    mb_exit_critical(mb);
+    return pending;
+}
 
-        switch ( eMode )
+mb_exception_t mb_error_to_exception(mb_err_t error)
+{
+    switch (error)
+    {
+    case MB_OK:
+        return MB_EX_NONE;
+    case MB_ENOREG:
+        return MB_EX_ILLEGAL_DATA_ADDRESS;
+    case MB_ETIMEDOUT:
+        return MB_EX_SLAVE_BUSY;
+    default:
+        return MB_EX_SLAVE_DEVICE_FAILURE;
+    }
+}
+
+/* ------------------------------ life cycle ----------------------------- */
+
+mb_err_t mb_init(mb_t *mb, const mb_config_t *config)
+{
+    if (mb == NULL)
+    {
+        return MB_EINVAL;
+    }
+    /* A failed init leaves the instance "not initialised". */
+    memset(mb, 0, sizeof(*mb));
+    if (config == NULL || config->port == NULL)
+    {
+        return MB_EINVAL;
+    }
+    const mb_port_ops_t *port = config->port;
+    if ((port->event_post == NULL) != (port->event_get == NULL))
+    {
+        return MB_EINVAL;
+    }
+
+    const mb_transport_t *transport = NULL;
+    bool serial = false;
+    switch (config->mode)
+    {
+#if MB_RTU_ENABLED
+    case MB_MODE_RTU:
+        transport = &mb_rtu_transport;
+        serial = true;
+        break;
+#endif
+#if MB_ASCII_ENABLED
+    case MB_MODE_ASCII:
+        transport = &mb_ascii_transport;
+        serial = true;
+        break;
+#endif
+#if MB_TCP_ENABLED
+    case MB_MODE_TCP:
+        transport = &mb_tcp_transport;
+        break;
+#endif
+    default:
+        return MB_EINVAL;
+    }
+
+    if (serial)
+    {
+        if (config->slave_address < MB_ADDRESS_MIN || config->slave_address > MB_ADDRESS_MAX ||
+            config->baud_rate == 0 || config->parity > MB_PAR_EVEN || config->stop_bits > 2 ||
+            !serial_ops_complete(port) || (config->tx_delay_ms != 0 && port->delay_ms == NULL))
         {
-#if MB_RTU_ENABLED > 0
-        case MB_RTU:
-#ifdef STM32_CMAKE // work around nasty gcc compiler bug
-          {
-            uint32_t* srcPtr    = NULL;
-            uint32_t* destPtr   = NULL;
-
-            __asm__ volatile ("ldr %0, =eMBRTUStart"    : "=r" (pvMBFrameStartCur));
-            __asm__ volatile ("ldr %0, =eMBRTUStop"     : "=r" (pvMBFrameStopCur));
-            __asm__ volatile ("ldr %0, =eMBRTUSend"     : "=r" (peMBFrameSendCur));
-            __asm__ volatile ("ldr %0, =eMBRTUReceive"  : "=r" (peMBFrameReceiveCur));
-            
-            pvMBFrameCloseCur   = NULL;
-
-            // Assign pxMBFrameCBByteReceived
-            __asm__ volatile ("ldr %0, =xMBRTUReceiveFSM"        : "=r" (srcPtr));
-            __asm__ volatile ("ldr %0, =pxMBFrameCBByteReceived" : "=r" (destPtr));
-            *destPtr = (uint32_t)srcPtr;
-
-            // Assign pxMBFrameCBTransmitterEmpty
-            __asm__ volatile ("ldr %0, =xMBRTUTransmitFSM"           : "=r" (srcPtr));
-            __asm__ volatile ("ldr %0, =pxMBFrameCBTransmitterEmpty" : "=r" (destPtr));
-            *destPtr = (uint32_t)srcPtr;
-
-            // Assign pxMBPortCBTimerExpired
-            __asm__ volatile ("ldr %0, =xMBRTUTimerT35Expired"  : "=r" (srcPtr));
-            __asm__ volatile ("ldr %0, =pxMBPortCBTimerExpired" : "=r" (destPtr));
-            *destPtr = (uint32_t)srcPtr;
-          }
-#else
-            pvMBFrameStartCur = eMBRTUStart;
-            pvMBFrameStopCur = eMBRTUStop;
-            peMBFrameSendCur = eMBRTUSend;
-            peMBFrameReceiveCur = eMBRTUReceive;
-            pvMBFrameCloseCur = MB_PORT_HAS_CLOSE ? vMBPortClose : NULL;
-            pxMBFrameCBByteReceived = xMBRTUReceiveFSM;
-            pxMBFrameCBTransmitterEmpty = xMBRTUTransmitFSM;
-            pxMBPortCBTimerExpired = xMBRTUTimerT35Expired;
-#endif
-            eStatus = eMBRTUInit( ucMBAddress, ucPort, ulBaudRate, eParity, ucStopBits );
-            break;
-#endif
-#if MB_ASCII_ENABLED > 0
-        case MB_ASCII:
-#ifdef STM32_CMAKE // work around nasty gcc compiler bug
-          {
-            uint32_t* srcPtr  = NULL;
-            uint32_t* destPtr = NULL;
-
-            __asm__ volatile ("ldr %0, =eMBASCIIStart"   : "=r" (pvMBFrameStartCur));
-            __asm__ volatile ("ldr %0, =eMBASCIIStop"    : "=r" (pvMBFrameStopCur));
-            __asm__ volatile ("ldr %0, =eMBASCIISend"    : "=r" (peMBFrameSendCur));
-            __asm__ volatile ("ldr %0, =eMBASCIIReceive" : "=r" (peMBFrameReceiveCur));
-            
-            pvMBFrameCloseCur = NULL;
-
-            // Assign pxMBFrameCBByteReceived
-            __asm__ volatile ("ldr %0, =xMBASCIIReceiveFSM"      : "=r" (srcPtr));
-            __asm__ volatile ("ldr %0, =pxMBFrameCBByteReceived" : "=r" (destPtr));
-            *destPtr = (uint32_t)srcPtr;
-
-            // Assign pxMBFrameCBTransmitterEmpty
-            __asm__ volatile ("ldr %0, =xMBASCIITransmitFSM"         : "=r" (srcPtr));
-            __asm__ volatile ("ldr %0, =pxMBFrameCBTransmitterEmpty" : "=r" (destPtr));
-            *destPtr = (uint32_t)srcPtr;
-
-            // Assign pxMBPortCBTimerExpired
-            __asm__ volatile ("ldr %0, =xMBASCIITimerT1SExpired" : "=r" (srcPtr));
-            __asm__ volatile ("ldr %0, =pxMBPortCBTimerExpired"  : "=r" (destPtr));
-            *destPtr = (uint32_t)srcPtr;
-          }
-#else
-            pvMBFrameStartCur = eMBASCIIStart;
-            pvMBFrameStopCur = eMBASCIIStop;
-            peMBFrameSendCur = eMBASCIISend;
-            peMBFrameReceiveCur = eMBASCIIReceive;
-            pvMBFrameCloseCur = MB_PORT_HAS_CLOSE ? vMBPortClose : NULL;
-            pxMBFrameCBByteReceived = xMBASCIIReceiveFSM;
-            pxMBFrameCBTransmitterEmpty = xMBASCIITransmitFSM;
-            pxMBPortCBTimerExpired = xMBASCIITimerT1SExpired;
-#endif
-            eStatus = eMBASCIIInit( ucMBAddress, ucPort, ulBaudRate, eParity, ucStopBits );
-            break;
-#endif
-        default:
-            eStatus = MB_EINVAL;
-        }
-
-        if( eStatus == MB_ENOERR )
-        {
-            if( !xMBPortEventInit(  ) )
-            {
-                /* port dependent event module initalization failed. */
-                eStatus = MB_EPORTERR;
-            }
-            else
-            {
-                eMBCurrentMode = eMode;
-                eMBState = STATE_DISABLED;
-            }
+            return MB_EINVAL;
         }
     }
-    return eStatus;
-}
+    else if (!tcp_ops_complete(port))
+    {
+        return MB_EINVAL;
+    }
 
-#if MB_TCP_ENABLED > 0
-eMBErrorCode
-eMBTCPInit( USHORT ucTCPPort )
-{
-    eMBErrorCode    eStatus = MB_ENOERR;
+    mb->port = port;
+    mb->port_ctx = config->port_ctx;
+    mb->callbacks = config->callbacks;
+    mb->user = config->user;
+    mb->mode = (uint8_t)config->mode;
+    mb->address = serial ? config->slave_address : MB_TCP_PSEUDO_ADDRESS;
+    mb->tx_delay_ms = serial ? config->tx_delay_ms : 0;
 
-    if( ( eStatus = eMBTCPDoInit( ucTCPPort ) ) != MB_ENOERR )
+    for (size_t i = 0; default_handlers[i].handler != NULL; i++)
     {
-        eMBState = STATE_DISABLED;
+        mb->handlers[i].function_code = default_handlers[i].function_code;
+        mb->handlers[i].handler = default_handlers[i].handler;
     }
-    else if( !xMBPortEventInit(  ) )
-    {
-        /* Port dependent event module initalization failed. */
-        eStatus = MB_EPORTERR;
-    }
-    else
-    {
-        pvMBFrameStartCur = eMBTCPStart;
-        pvMBFrameStopCur = eMBTCPStop;
-        peMBFrameReceiveCur = eMBTCPReceive;
-        peMBFrameSendCur = eMBTCPSend;
-        pvMBFrameCloseCur = MB_PORT_HAS_CLOSE ? vMBTCPPortClose : NULL;
-        ucMBAddress = MB_TCP_PSEUDO_ADDRESS;
-        eMBCurrentMode = MB_TCP;
-        eMBState = STATE_DISABLED;
-    }
-    return eStatus;
-}
+
+#if MB_FUNC_OTHER_REP_SLAVEID_ENABLED
+    mb->slave_id[0] = 0x00;
+    mb->slave_id[1] = 0xFF;
+    mb->slave_id_len = 2;
 #endif
 
-eMBErrorCode
-eMBRegisterCB( UCHAR ucFunctionCode, pxMBFunctionHandler pxHandler )
-{
-    int             i;
-    eMBErrorCode    eStatus;
-
-    if( ( 0 < ucFunctionCode ) && ( ucFunctionCode <= 127 ) )
+    mb_err_t status = transport->init(mb, config);
+    if (status != MB_OK)
     {
-        ENTER_CRITICAL_SECTION(  );
-        if( pxHandler != NULL )
-        {
-            for( i = 0; i < MB_FUNC_HANDLERS_MAX; i++ )
-            {
-                if( ( xFuncHandlers[i].pxHandler == NULL ) ||
-                    ( xFuncHandlers[i].pxHandler == pxHandler ) )
-                {
-                    xFuncHandlers[i].ucFunctionCode = ucFunctionCode;
-                    xFuncHandlers[i].pxHandler = pxHandler;
-                    break;
-                }
-            }
-            eStatus = ( i != MB_FUNC_HANDLERS_MAX ) ? MB_ENOERR : MB_ENORES;
-        }
-        else
-        {
-            for( i = 0; i < MB_FUNC_HANDLERS_MAX; i++ )
-            {
-                if( xFuncHandlers[i].ucFunctionCode == ucFunctionCode )
-                {
-                    xFuncHandlers[i].ucFunctionCode = 0;
-                    xFuncHandlers[i].pxHandler = NULL;
-                    break;
-                }
-            }
-            /* Remove can't fail. */
-            eStatus = MB_ENOERR;
-        }
-        EXIT_CRITICAL_SECTION(  );
+        return status;
     }
-    else
-    {
-        eStatus = MB_EINVAL;
-    }
-    return eStatus;
+    mb->transport = transport;
+    mb->state = MB_STATE_DISABLED;
+    return MB_OK;
 }
 
-
-eMBErrorCode
-eMBClose( void )
+mb_err_t mb_enable(mb_t *mb)
 {
-    eMBErrorCode    eStatus = MB_ENOERR;
-
-    if( eMBState == STATE_DISABLED )
-    {
-        if( pvMBFrameCloseCur != NULL )
-        {
-            pvMBFrameCloseCur(  );
-        }
-    }
-    else
-    {
-        eStatus = MB_EILLSTATE;
-    }
-    return eStatus;
-}
-
-eMBErrorCode
-eMBEnable( void )
-{
-    eMBErrorCode    eStatus = MB_ENOERR;
-
-    if( eMBState == STATE_DISABLED )
-    {
-        /* Activate the protocol stack. */
-        pvMBFrameStartCur(  );
-        eMBState = STATE_ENABLED;
-    }
-    else
-    {
-        eStatus = MB_EILLSTATE;
-    }
-    return eStatus;
-}
-
-eMBErrorCode
-eMBDisable( void )
-{
-    eMBErrorCode    eStatus;
-
-    if( eMBState == STATE_ENABLED )
-    {
-        pvMBFrameStopCur(  );
-        eMBState = STATE_DISABLED;
-        eStatus = MB_ENOERR;
-    }
-    else if( eMBState == STATE_DISABLED )
-    {
-        eStatus = MB_ENOERR;
-    }
-    else
-    {
-        eStatus = MB_EILLSTATE;
-    }
-    return eStatus;
-}
-
-eMBErrorCode
-eMBPoll( void )
-{
-    static UCHAR   *ucMBFrame;
-    static UCHAR    ucRcvAddress;
-    static UCHAR    ucFunctionCode;
-    static USHORT   usLength;
-    static eMBException eException;
-
-    int             i;
-    eMBErrorCode    eStatus = MB_ENOERR;
-    eMBEventType    eEvent;
-
-    /* Check if the protocol stack is ready. */
-    if( eMBState != STATE_ENABLED )
+    if (mb == NULL || mb->state != MB_STATE_DISABLED)
     {
         return MB_EILLSTATE;
     }
+    mb->state = MB_STATE_ENABLED;
+    mb->transport->start(mb);
+    return MB_OK;
+}
 
-    /* Check if there is a event available. If not return control to caller.
-     * Otherwise we will handle the event. */
-    if( xMBPortEventGet( &eEvent ) == TRUE )
+mb_err_t mb_disable(mb_t *mb)
+{
+    if (mb == NULL)
     {
-        switch ( eEvent )
+        return MB_EILLSTATE;
+    }
+    switch (mb->state)
+    {
+    case MB_STATE_ENABLED:
+        mb->transport->stop(mb);
+        mb->state = MB_STATE_DISABLED;
+        return MB_OK;
+    case MB_STATE_DISABLED:
+        return MB_OK;
+    default:
+        return MB_EILLSTATE;
+    }
+}
+
+mb_err_t mb_close(mb_t *mb)
+{
+    if (mb == NULL || mb->state != MB_STATE_DISABLED)
+    {
+        return MB_EILLSTATE;
+    }
+    mb->transport->close(mb);
+    mb->transport = NULL;
+    mb->state = MB_STATE_NOT_INITIALIZED;
+    return MB_OK;
+}
+
+/* -------------------------------- poll --------------------------------- */
+
+static mb_err_t execute(mb_t *mb)
+{
+    uint8_t *pdu = mb->frame;
+    uint16_t len = mb->frame_len;
+    uint8_t function_code = pdu[MB_PDU_FUNC_OFF];
+    mb_exception_t exception = MB_EX_ILLEGAL_FUNCTION;
+
+    if (function_code != MB_FUNC_NONE && (function_code & MB_FUNC_ERROR) == 0)
+    {
+        for (size_t i = 0; i < MB_FUNC_HANDLERS_MAX; i++)
         {
-        case EV_READY:
-            break;
-
-        case EV_FRAME_RECEIVED:
-            eStatus = peMBFrameReceiveCur( &ucRcvAddress, &ucMBFrame, &usLength );
-            if( eStatus == MB_ENOERR )
+            if (mb->handlers[i].function_code == function_code)
             {
-                /* Check if the frame is for us. If not ignore the frame. */
-                if( ( ucRcvAddress == ucMBAddress ) || ( ucRcvAddress == MB_ADDRESS_BROADCAST ) )
-                {
-                    ( void )xMBPortEventPost( EV_EXECUTE );
-                }
+                exception = mb->handlers[i].handler(mb, pdu, &len);
+                break;
             }
-            break;
-
-        case EV_EXECUTE:
-            ucFunctionCode = ucMBFrame[MB_PDU_FUNC_OFF];
-            eException = MB_EX_ILLEGAL_FUNCTION;
-            for( i = 0; i < MB_FUNC_HANDLERS_MAX; i++ )
-            {
-                /* Skip slots cleared by eMBRegisterCB. */
-                if( xFuncHandlers[i].ucFunctionCode == 0 )
-                {
-                    continue;
-                }
-                else if( xFuncHandlers[i].ucFunctionCode == ucFunctionCode )
-                {
-                    eException = xFuncHandlers[i].pxHandler( ucMBFrame, &usLength );
-                    break;
-                }
-            }
-
-            /* If the request was not sent to the broadcast address we
-             * return a reply. */
-            if( ucRcvAddress != MB_ADDRESS_BROADCAST )
-            {
-                if( eException != MB_EX_NONE )
-                {
-                    /* An exception occured. Build an error frame. */
-                    usLength = 0;
-                    ucMBFrame[usLength++] = ( UCHAR )( ucFunctionCode | MB_FUNC_ERROR );
-                    ucMBFrame[usLength++] = eException;
-                }
-#if MB_ASCII_ENABLED > 0
-                if( ( eMBCurrentMode == MB_ASCII ) && MB_ASCII_TIMEOUT_WAIT_BEFORE_SEND_MS )
-                {
-                    vMBPortTimersDelay( MB_ASCII_TIMEOUT_WAIT_BEFORE_SEND_MS );
-                }                
-#elif MB_RTU_ENABLED > 0
-                if ( ( eMBCurrentMode == MB_RTU ) && MB_RTU_TIMEOUT_WAIT_BEFORE_SEND_MS )
-                {
-                    vMBPortTimersDelay( MB_RTU_TIMEOUT_WAIT_BEFORE_SEND_MS );
-                }
-#endif
-                eStatus = peMBFrameSendCur( ucMBAddress, ucMBFrame, usLength );
-            }
-            break;
-
-        case EV_FRAME_SENT:
-            break;
         }
     }
-    return eStatus;
+
+    /* Broadcasts are executed but never answered. */
+    if (mb->rcv_address == MB_ADDRESS_BROADCAST)
+    {
+        return MB_OK;
+    }
+
+    if (exception == MB_EX_NONE && (len < MB_PDU_SIZE_MIN || len > MB_PDU_SIZE_MAX))
+    {
+        /* A handler produced an impossible response. */
+        exception = MB_EX_SLAVE_DEVICE_FAILURE;
+    }
+    if (exception != MB_EX_NONE)
+    {
+        len = 0;
+        pdu[len++] = (uint8_t)(function_code | MB_FUNC_ERROR);
+        pdu[len++] = (uint8_t)exception;
+    }
+    if (mb->tx_delay_ms != 0)
+    {
+        mb->port->delay_ms(mb->port_ctx, mb->tx_delay_ms);
+    }
+    return mb->transport->send(mb, mb->address, pdu, len);
+}
+
+mb_err_t mb_poll(mb_t *mb)
+{
+    mb_event_t event;
+    mb_err_t status = MB_OK;
+
+    if (mb == NULL || mb->state != MB_STATE_ENABLED)
+    {
+        return MB_EILLSTATE;
+    }
+    if (!get_event(mb, &event))
+    {
+        return MB_OK;
+    }
+
+    switch (event)
+    {
+    case MB_EV_READY:
+    case MB_EV_FRAME_SENT:
+        break;
+
+    case MB_EV_FRAME_RECEIVED:
+        status = mb->transport->receive(mb, &mb->rcv_address, &mb->frame, &mb->frame_len);
+        if (status == MB_OK &&
+            (mb->rcv_address == mb->address || mb->rcv_address == MB_ADDRESS_BROADCAST))
+        {
+            (void)mb_port_post_event(mb, MB_EV_EXECUTE);
+        }
+        break;
+
+    case MB_EV_EXECUTE:
+        MB_ASSERT(mb->frame != NULL && mb->frame_len >= MB_PDU_SIZE_MIN);
+        status = execute(mb);
+        break;
+
+    default:
+        break;
+    }
+    return status;
+}
+
+bool mb_event_pending(const mb_t *mb)
+{
+    if (mb->port != NULL && mb->port->event_get != NULL)
+    {
+        return true;
+    }
+    return mb->ev_pending;
+}
+
+/* ------------------------------ handlers ------------------------------- */
+
+mb_err_t mb_register_handler(mb_t *mb, uint8_t function_code, mb_handler_t handler)
+{
+    if (mb == NULL || mb->port == NULL || function_code == MB_FUNC_NONE ||
+        (function_code & MB_FUNC_ERROR) != 0)
+    {
+        return MB_EINVAL;
+    }
+
+    mb_err_t status = MB_OK;
+    mb_enter_critical(mb);
+    if (handler != NULL)
+    {
+        size_t slot = MB_FUNC_HANDLERS_MAX;
+        for (size_t i = 0; i < MB_FUNC_HANDLERS_MAX; i++)
+        {
+            if (mb->handlers[i].function_code == function_code)
+            {
+                slot = i;
+                break;
+            }
+            if (slot == MB_FUNC_HANDLERS_MAX && mb->handlers[i].function_code == MB_FUNC_NONE)
+            {
+                slot = i; /* first free slot, unless the code is found later */
+            }
+        }
+        if (slot < MB_FUNC_HANDLERS_MAX)
+        {
+            mb->handlers[slot].function_code = function_code;
+            mb->handlers[slot].handler = handler;
+        }
+        else
+        {
+            status = MB_ENORES;
+        }
+    }
+    else
+    {
+        for (size_t i = 0; i < MB_FUNC_HANDLERS_MAX; i++)
+        {
+            if (mb->handlers[i].function_code == function_code)
+            {
+                mb->handlers[i].function_code = MB_FUNC_NONE;
+                mb->handlers[i].handler = NULL;
+            }
+        }
+    }
+    mb_exit_critical(mb);
+    return status;
+}
+
+void *mb_get_user(const mb_t *mb)
+{
+    return mb->user;
+}
+
+/* ------------------------------ port entry ----------------------------- */
+
+bool mb_port_on_rx(mb_t *mb)
+{
+    if (mb->transport == NULL || mb->transport->on_rx == NULL)
+    {
+        return false;
+    }
+    return mb->transport->on_rx(mb);
+}
+
+bool mb_port_on_tx_empty(mb_t *mb)
+{
+    if (mb->transport == NULL || mb->transport->on_tx_empty == NULL)
+    {
+        return false;
+    }
+    return mb->transport->on_tx_empty(mb);
+}
+
+bool mb_port_on_timer(mb_t *mb)
+{
+    if (mb->transport == NULL || mb->transport->on_timer == NULL)
+    {
+        return false;
+    }
+    return mb->transport->on_timer(mb);
+}
+
+bool mb_port_post_event(mb_t *mb, mb_event_t event)
+{
+    if (mb->port == NULL)
+    {
+        return false;
+    }
+    if (mb->port->event_post != NULL)
+    {
+        return mb->port->event_post(mb->port_ctx, event);
+    }
+    mb->ev = (uint8_t)event;
+    mb->ev_pending = true;
+    return true;
 }

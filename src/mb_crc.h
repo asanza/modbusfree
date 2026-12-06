@@ -1,4 +1,12 @@
-/* 
+/*
+ * modbusfree: Modbus RTU/ASCII/TCP server stack for embedded systems.
+ *
+ * Copyright (c) 2026 Diego Asanza
+ * SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+ *
+ * Licensed under the Apache License, Version 2.0 (see LICENSE). This file is
+ * derived from FreeModbus, whose code remains under the following notice:
+ *
  * FreeModbus Libary: A portable Modbus implementation for Modbus ASCII/RTU.
  * Copyright (c) 2006-2018 Christian Walter <cwalter@embedded-solutions.at>
  * All rights reserved.
@@ -27,9 +35,12 @@
  *
  */
 
-#ifndef _MB_CRC_H
-#define _MB_CRC_H
+#ifndef MODBUSFREE_MB_CRC_H
+#define MODBUSFREE_MB_CRC_H
 
-USHORT          usMBCRC16( const UCHAR * pucFrame, USHORT usLen );
+#include <stdint.h>
+
+/* CRC-16 of a Modbus RTU frame. The CRC of a frame including its CRC is 0. */
+uint16_t mb_crc16(const uint8_t *data, uint16_t len);
 
 #endif

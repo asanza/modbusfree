@@ -1,4 +1,12 @@
-/* 
+/*
+ * modbusfree: Modbus RTU/ASCII/TCP server stack for embedded systems.
+ *
+ * Copyright (c) 2026 Diego Asanza
+ * SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+ *
+ * Licensed under the Apache License, Version 2.0 (see LICENSE). This file is
+ * derived from FreeModbus, whose code remains under the following notice:
+ *
  * FreeModbus Libary: A portable Modbus implementation for Modbus ASCII/RTU.
  * Copyright (c) 2006-2018 Christian Walter <cwalter@embedded-solutions.at>
  * All rights reserved.
@@ -27,401 +35,263 @@
  *
  */
 
-/* ----------------------- System includes ----------------------------------*/
-#include "stdlib.h"
-#include "string.h"
+#include "mb_crc.h"
+#include "mb_internal.h"
 
-/* ----------------------- Platform includes --------------------------------*/
-#include "port.h"
+#if MB_RTU_ENABLED
 
-/* ----------------------- Modbus includes ----------------------------------*/
-#include "mb.h"
-#include "mbrtu.h"
-#include "mbframe.h"
+#define RTU_SIZE_MIN 4   /* address + function code + CRC */
+#define RTU_SIZE_MAX 256 /* address + 253 byte PDU + CRC */
+#define RTU_SIZE_CRC 2
+#define RTU_ADDR_OFF 0
+#define RTU_PDU_OFF 1
 
-#include "mbcrc.h"
-#include "mbport.h"
-
-/* ----------------------- Defines ------------------------------------------*/
-#define MB_SER_PDU_SIZE_MIN     4       /*!< Minimum size of a Modbus RTU frame. */
-#define MB_SER_PDU_SIZE_MAX     256     /*!< Maximum size of a Modbus RTU frame. */
-#define MB_SER_PDU_SIZE_CRC     2       /*!< Size of CRC field in PDU. */
-#define MB_SER_PDU_ADDR_OFF     0       /*!< Offset of slave address in Ser-PDU. */
-#define MB_SER_PDU_PDU_OFF      1       /*!< Offset of Modbus-PDU in Ser-PDU. */
-
-/* ----------------------- Type definitions ---------------------------------*/
-typedef enum
-{
-    STATE_RX_INIT,              /*!< Receiver is in initial state. */
-    STATE_RX_IDLE,              /*!< Receiver is in idle state. */
-    STATE_RX_RCV,               /*!< Frame is beeing received. */
-    STATE_RX_ERROR              /*!< If the frame is invalid. */
-} eMBRcvState;
-
-typedef enum
-{
-    STATE_TX_IDLE,              /*!< Transmitter is in idle state. */
-    STATE_TX_XMIT               /*!< Transmitter is in transfer state. */
-} eMBSndState;
-
-/* ----------------------- Static variables ---------------------------------*/
-static volatile eMBSndState eSndState;
-static volatile eMBRcvState eRcvState;
-
-volatile UCHAR  ucRTUBuf[MB_SER_PDU_SIZE_MAX];
-
-static volatile UCHAR *pucSndBufferCur;
-static volatile USHORT usSndBufferCount;
-
-static volatile USHORT usRcvBufferPos;
-
-/* ----------------------- Start implementation -----------------------------*/
-eMBErrorCode
-eMBRTUInit( UCHAR ucSlaveAddress, UCHAR ucPort, ULONG ulBaudRate, eMBParity eParity,
-            UCHAR ucStopBits )
-{
-    eMBErrorCode    eStatus = MB_ENOERR;
-    ULONG           usTimerT35_50us;
-
-    ( void )ucSlaveAddress;
-    ENTER_CRITICAL_SECTION(  );
-
-    /* Modbus RTU uses 8 Databits. */
-    if( xMBPortSerialInit( ucPort, ulBaudRate, 8, eParity, ucStopBits ) != TRUE )
-    {
-        eStatus = MB_EPORTERR;
-    }
-    else
-    {
-        /* If baudrate > 19200 then we should use the fixed timer values
-         * t35 = 1750us. Otherwise t35 must be 3.5 times the character time.
-         */
-        if( ulBaudRate > 19200 )
-        {
-            usTimerT35_50us = 35;       /* 1800us. */
-        }
-        else
-        {
-            /* The timer reload value for a character is given by:
-             *
-             * ChTimeValue = Ticks_per_1s / ( Baudrate / 11 )
-             *             = 11 * Ticks_per_1s / Baudrate
-             *             = 220000 / Baudrate
-             * The reload for t3.5 is 1.5 times this value and similary
-             * for t3.5.
-             */
-            usTimerT35_50us = ( 7UL * 220000UL ) / ( 2UL * ulBaudRate );
-        }
-        if( xMBPortTimersInit( ( USHORT ) usTimerT35_50us ) != TRUE )
-        {
-            eStatus = MB_EPORTERR;
-        }
-    }
-    EXIT_CRITICAL_SECTION(  );
-
-    return eStatus;
-}
-
-void
-eMBRTUStart( void )
-{
-    ENTER_CRITICAL_SECTION(  );
-    /* Initially the receiver is in the state STATE_RX_INIT. we start
-     * the timer and if no character is received within t3.5 we change
-     * to STATE_RX_IDLE. This makes sure that we delay startup of the
-     * modbus protocol stack until the bus is free.
-     */
-    eRcvState = STATE_RX_INIT;
-    vMBPortSerialEnable( TRUE, FALSE );
-    vMBPortTimersEnable(  );
-
-    EXIT_CRITICAL_SECTION(  );
-}
-
-void
-eMBRTUStop( void )
-{
-    ENTER_CRITICAL_SECTION(  );
-    vMBPortSerialEnable( FALSE, FALSE );
-    vMBPortTimersDisable(  );
-    EXIT_CRITICAL_SECTION(  );
-}
-
-eMBErrorCode
-eMBRTUReceive( UCHAR * pucRcvAddress, UCHAR ** pucFrame, USHORT * pusLength )
-{
-    eMBErrorCode    eStatus = MB_ENOERR;
-    USHORT          usCRC16Result = 0;
-
-    ENTER_CRITICAL_SECTION(  );
-    assert( usRcvBufferPos <= MB_SER_PDU_SIZE_MAX );
-
-    /* Length and CRC check */
-#ifdef STM32_CMAKE // work around nasty gcc compiler bug
-    {
-        volatile UCHAR* srcPtr;
-        
-        // Get the correct address of ucRTUBuf
-        __asm__ volatile ("ldr %0, =ucRTUBuf" : "=r" (srcPtr));
-        
-        // Calculate CRC using the correct buffer address
-        usCRC16Result = usMBCRC16( (UCHAR*)srcPtr, usRcvBufferPos );
-        
-        if( ( usRcvBufferPos >= MB_SER_PDU_SIZE_MIN ) && ( usCRC16Result == 0 ) )
-        {
-            // Save the address field
-            *pucRcvAddress = *srcPtr; // First byte is the address
-            
-            // Calculate length as before
-            *pusLength = ( USHORT )( usRcvBufferPos - MB_SER_PDU_PDU_OFF - MB_SER_PDU_SIZE_CRC );
-            
-            // Set the frame pointer to point to the correct location
-            *pucFrame = ( UCHAR * )( srcPtr + MB_SER_PDU_PDU_OFF );
-        }
-        else
-        {
-            eStatus = MB_EIO;
-        }
-    }
-#else
-    if( ( usRcvBufferPos >= MB_SER_PDU_SIZE_MIN )
-        && ( usMBCRC16( ( UCHAR * ) ucRTUBuf, usRcvBufferPos ) == 0 ) )
-    {
-        /* Save the address field. All frames are passed to the upper layed
-         * and the decision if a frame is used is done there.
-         */
-        *pucRcvAddress = ucRTUBuf[MB_SER_PDU_ADDR_OFF];
-
-        /* Total length of Modbus-PDU is Modbus-Serial-Line-PDU minus
-         * size of address field and CRC checksum.
-         */
-        *pusLength = ( USHORT )( usRcvBufferPos - MB_SER_PDU_PDU_OFF - MB_SER_PDU_SIZE_CRC );
-
-        /* Return the start of the Modbus PDU to the caller. */
-        *pucFrame = ( UCHAR * ) & ucRTUBuf[MB_SER_PDU_PDU_OFF];
-    }
-    else
-    {
-        eStatus = MB_EIO;
-    }
+#if RTU_SIZE_MAX > MB_SER_BUF_SIZE
+#error "serial buffer too small for RTU"
 #endif
 
-    EXIT_CRITICAL_SECTION(  );
-    return eStatus;
-}
-
-eMBErrorCode
-eMBRTUSend( UCHAR ucSlaveAddress, const UCHAR * pucFrame, USHORT usLength )
+enum
 {
-    eMBErrorCode    eStatus = MB_ENOERR;
-    USHORT          usCRC16;
+    RX_INIT,  /* waiting for t3.5 of silence after start-up */
+    RX_IDLE,  /* waiting for a frame */
+    RX_RCV,   /* receiving a frame */
+    RX_ERROR, /* frame too long: wait for its end */
+};
 
-    ENTER_CRITICAL_SECTION(  );
+enum
+{
+    TX_IDLE,
+    TX_XMIT
+};
 
-    /* Check if the receiver is still in idle state. If not we where to
-     * slow with processing the received frame and the master sent another
-     * frame on the network. We have to abort sending the frame.
-     */
-    if( eRcvState == STATE_RX_IDLE )
+static mb_err_t rtu_init(mb_t *mb, const mb_config_t *config)
+{
+    uint32_t t35_50us;
+
+    if (config->baud_rate > 19200)
     {
-        /* First byte before the Modbus-PDU is the slave address. */
-        pucSndBufferCur = ( UCHAR * ) pucFrame - 1;
-        usSndBufferCount = 1;
-
-        /* Now copy the Modbus-PDU into the Modbus-Serial-Line-PDU. */
-        pucSndBufferCur[MB_SER_PDU_ADDR_OFF] = ucSlaveAddress;
-        usSndBufferCount += usLength;
-
-        /* Calculate CRC16 checksum for Modbus-Serial-Line-PDU. */
-        usCRC16 = usMBCRC16( ( UCHAR * ) pucSndBufferCur, usSndBufferCount );
-        
-#ifdef STM32_CMAKE // work around nasty gcc compiler bug
-        volatile UCHAR* destPtr;
-        
-        // Get the correct address of ucRTUBuf
-        __asm__ volatile ("ldr %0, =ucRTUBuf" : "=r" (destPtr));
-        
-        // Store the CRC bytes at the correct positions
-        *(destPtr + usSndBufferCount) = ( UCHAR )( usCRC16 & 0xFF );
-        usSndBufferCount++;
-        
-        *(destPtr + usSndBufferCount) = ( UCHAR )( usCRC16 >> 8 );
-        usSndBufferCount++;
-#else
-        ucRTUBuf[usSndBufferCount++] = ( UCHAR )( usCRC16 & 0xFF );
-        ucRTUBuf[usSndBufferCount++] = ( UCHAR )( usCRC16 >> 8 );
-#endif
-
-        /* Activate the transmitter. */
-        eSndState = STATE_TX_XMIT;
-        vMBPortSerialEnable( FALSE, TRUE );
+        /* Fixed inter-frame delay of 1750us above 19200 baud. */
+        t35_50us = 35;
     }
     else
     {
-        eStatus = MB_EIO;
+        /* One character is 11 bits, so 3.5 characters in 50us ticks are
+         * 3.5 * 11 * 20000 / baud = 7 * 220000 / (2 * baud). */
+        t35_50us = (7U * 220000U) / (2U * config->baud_rate);
+        if (t35_50us > UINT16_MAX)
+        {
+            return MB_EINVAL;
+        }
     }
-    EXIT_CRITICAL_SECTION(  );
-    return eStatus;
+
+    mb_err_t status = MB_OK;
+    uint8_t stop_bits = config->stop_bits != 0 ? config->stop_bits : 1;
+    mb_enter_critical(mb);
+    if (!mb->port->serial_init(mb->port_ctx, config->baud_rate, 8, config->parity, stop_bits) ||
+        !mb->port->timer_init(mb->port_ctx, (uint16_t)t35_50us))
+    {
+        status = MB_EPORTERR;
+    }
+    mb_exit_critical(mb);
+    return status;
 }
 
-BOOL
-xMBRTUReceiveFSM( void )
+static void rtu_start(mb_t *mb)
 {
-    BOOL            xTaskNeedSwitch = FALSE;
-    UCHAR           ucByte;
+    mb_enter_critical(mb);
+    /* Wait for t3.5 of silence before accepting a frame, so start-up does
+     * not happen in the middle of a frame on the bus. */
+    mb->ser.rx_state = RX_INIT;
+    mb->ser.tx_state = TX_IDLE;
+    mb->port->serial_enable(mb->port_ctx, true, false);
+    mb->port->timer_enable(mb->port_ctx);
+    mb_exit_critical(mb);
+}
 
-    assert( eSndState == STATE_TX_IDLE );
+static void rtu_stop(mb_t *mb)
+{
+    mb_enter_critical(mb);
+    mb->port->serial_enable(mb->port_ctx, false, false);
+    mb->port->timer_disable(mb->port_ctx);
+    mb_exit_critical(mb);
+}
+
+static void rtu_close(mb_t *mb)
+{
+    if (mb->port->serial_close != NULL)
+    {
+        mb->port->serial_close(mb->port_ctx);
+    }
+    if (mb->port->timer_close != NULL)
+    {
+        mb->port->timer_close(mb->port_ctx);
+    }
+}
+
+static mb_err_t rtu_receive(mb_t *mb, uint8_t *address, uint8_t **pdu, uint16_t *len)
+{
+    mb_err_t status = MB_OK;
+
+    mb_enter_critical(mb);
+    uint16_t pos = mb->ser.rx_pos;
+    MB_ASSERT(pos <= RTU_SIZE_MAX);
+    if (pos >= RTU_SIZE_MIN && mb_crc16(mb->ser.buf, pos) == 0)
+    {
+        *address = mb->ser.buf[RTU_ADDR_OFF];
+        *len = (uint16_t)(pos - RTU_PDU_OFF - RTU_SIZE_CRC);
+        *pdu = &mb->ser.buf[RTU_PDU_OFF];
+    }
+    else
+    {
+        status = MB_EIO;
+    }
+    mb_exit_critical(mb);
+    return status;
+}
+
+static mb_err_t rtu_send(mb_t *mb, uint8_t address, uint8_t *pdu, uint16_t len)
+{
+    mb_err_t status = MB_OK;
+
+    /* The PDU is in place in the receive buffer, after the address. */
+    (void)pdu;
+    MB_ASSERT(pdu == &mb->ser.buf[RTU_PDU_OFF] && len <= MB_PDU_SIZE_MAX);
+    mb_enter_critical(mb);
+    /* If the receiver is no longer idle the master has started a new frame
+     * because we were too slow: drop the response. */
+    if (mb->ser.rx_state == RX_IDLE)
+    {
+        uint8_t *buf = mb->ser.buf;
+        uint16_t count = (uint16_t)(len + 1);
+        buf[RTU_ADDR_OFF] = address;
+        uint16_t crc = mb_crc16(buf, count);
+        buf[count++] = (uint8_t)(crc & 0xFF);
+        buf[count++] = (uint8_t)(crc >> 8);
+
+        mb->ser.tx_cur = buf;
+        mb->ser.tx_count = count;
+        mb->ser.tx_state = TX_XMIT;
+        mb->port->serial_enable(mb->port_ctx, false, true);
+    }
+    else
+    {
+        status = MB_EIO;
+    }
+    mb_exit_critical(mb);
+    return status;
+}
+
+static bool rtu_on_rx(mb_t *mb)
+{
+    uint8_t byte = 0;
+
+    MB_ASSERT(mb->ser.tx_state == TX_IDLE);
 
     /* Always read the character. */
-    ( void )xMBPortSerialGetByte( ( CHAR * ) & ucByte );
+    (void)mb->port->serial_get_byte(mb->port_ctx, &byte);
 
-    switch ( eRcvState )
+    switch (mb->ser.rx_state)
     {
-        /* If we have received a character in the init state we have to
-         * wait until the frame is finished.
-         */
-    case STATE_RX_INIT:
-        vMBPortTimersEnable(  );
+    case RX_INIT:
+    case RX_ERROR:
+        /* Wait until the bus has been silent for t3.5. */
         break;
 
-        /* In the error state we wait until all characters in the
-         * damaged frame are transmitted.
-         */
-    case STATE_RX_ERROR:
-        vMBPortTimersEnable(  );
+    case RX_IDLE:
+        mb->ser.rx_pos = 0;
+        mb->ser.buf[mb->ser.rx_pos++] = byte;
+        mb->ser.rx_state = RX_RCV;
         break;
 
-        /* In the idle state we wait for a new character. If a character
-         * is received the t1.5 and t3.5 timers are started and the
-         * receiver is in the state STATE_RX_RECEIVCE.
-         */
-    case STATE_RX_IDLE:
-        usRcvBufferPos = 0;
-
-#ifdef STM32_CMAKE // work around nasty gcc compiler bug
-        volatile UCHAR* destPtr;
-
-        __asm__ volatile ("ldr %0, =ucRTUBuf" : "=r" (destPtr));
-
-        destPtr += usRcvBufferPos;
-
-        *destPtr = ucByte;
-
-        usRcvBufferPos++;
-#else
-        ucRTUBuf[usRcvBufferPos++] = ucByte;
-#endif
-        eRcvState = STATE_RX_RCV;
-
-        /* Enable t3.5 timers. */
-        vMBPortTimersEnable(  );
-        break;
-
-        /* We are currently receiving a frame. Reset the timer after
-         * every character received. If more than the maximum possible
-         * number of bytes in a modbus frame is received the frame is
-         * ignored.
-         */
-    case STATE_RX_RCV:
-        if( usRcvBufferPos < MB_SER_PDU_SIZE_MAX )
-        {
-#ifdef STM32_CMAKE // work around nasty gcc compiler bug
-            volatile UCHAR* destPtr;
-    
-            __asm__ volatile ("ldr %0, =ucRTUBuf" : "=r" (destPtr));
-    
-            destPtr += usRcvBufferPos;
-    
-            *destPtr = ucByte;
-            
-            usRcvBufferPos++;
-#else
-            ucRTUBuf[usRcvBufferPos++] = ucByte;
-#endif            
-        }
-        else
-        {
-            eRcvState = STATE_RX_ERROR;
-        }
-        vMBPortTimersEnable(  );
-        break;
-    }
-    return xTaskNeedSwitch;
-}
-
-BOOL
-xMBRTUTransmitFSM( void )
-{
-    BOOL            xNeedPoll = FALSE;
-
-    assert( eRcvState == STATE_RX_IDLE );
-
-    switch ( eSndState )
-    {
-        /* We should not get a transmitter event if the transmitter is in
-         * idle state.  */
-    case STATE_TX_IDLE:
-        /* enable receiver/disable transmitter. */
-        vMBPortSerialEnable( TRUE, FALSE );
-        break;
-
-    case STATE_TX_XMIT:
-        /* check if we are finished. */
-        if( usSndBufferCount != 0 )
-        {
-            xMBPortSerialPutByte( ( CHAR )*pucSndBufferCur );
-            pucSndBufferCur++;  /* next byte in sendbuffer. */
-            usSndBufferCount--;
-        }
-        else
-        {
-            xNeedPoll = xMBPortEventPost( EV_FRAME_SENT );
-#ifdef MB_TX_COMPLETE_EMPTY
-            /* Optionally disable this as the final character MAY STILL SENDING when this is raised
-             * Instead use the STATE_TX_IDLE when next called on TX_COMPLETE when needed */
-#else
-            /* Disable transmitter. This prevents another transmit buffer
-             * empty interrupt. */
-            vMBPortSerialEnable( TRUE, FALSE );
-#endif
-            eSndState = STATE_TX_IDLE;
-        }
-        break;
-    }
-
-    return xNeedPoll;
-}
-
-BOOL
-xMBRTUTimerT35Expired( void )
-{
-    BOOL            xNeedPoll = FALSE;
-
-    switch ( eRcvState )
-    {
-        /* Timer t35 expired. Startup phase is finished. */
-    case STATE_RX_INIT:
-        xNeedPoll = xMBPortEventPost( EV_READY );
-        break;
-
-        /* A frame was received and t35 expired. Notify the listener that
-         * a new frame was received. */
-    case STATE_RX_RCV:
-        xNeedPoll = xMBPortEventPost( EV_FRAME_RECEIVED );
-        break;
-
-        /* An error occured while receiving the frame. */
-    case STATE_RX_ERROR:
-        break;
-
-        /* Function called in an illegal state. */
+    case RX_RCV:
     default:
-        assert( ( eRcvState == STATE_RX_INIT ) ||
-                ( eRcvState == STATE_RX_RCV ) || ( eRcvState == STATE_RX_ERROR ) );
+        if (mb->ser.rx_pos < RTU_SIZE_MAX)
+        {
+            mb->ser.buf[mb->ser.rx_pos++] = byte;
+        }
+        else
+        {
+            mb->ser.rx_state = RX_ERROR;
+        }
+        break;
     }
-
-    vMBPortTimersDisable(  );
-    eRcvState = STATE_RX_IDLE;
-
-    return xNeedPoll;
+    /* Every character restarts t3.5. */
+    mb->port->timer_enable(mb->port_ctx);
+    return false;
 }
+
+static bool rtu_on_tx_empty(mb_t *mb)
+{
+    bool need_poll = false;
+
+    MB_ASSERT(mb->ser.rx_state == RX_IDLE);
+
+    switch (mb->ser.tx_state)
+    {
+    case TX_IDLE:
+        /* Nothing to send (or the last character of a frame has left the
+         * UART with MB_RTU_TX_COMPLETE_EMPTY): back to receiving. */
+        mb->port->serial_enable(mb->port_ctx, true, false);
+        break;
+
+    case TX_XMIT:
+    default:
+        if (mb->ser.tx_count != 0)
+        {
+            (void)mb->port->serial_put_byte(mb->port_ctx, *mb->ser.tx_cur);
+            mb->ser.tx_cur++;
+            mb->ser.tx_count--;
+        }
+        else
+        {
+            need_poll = mb_port_post_event(mb, MB_EV_FRAME_SENT);
+#if !MB_RTU_TX_COMPLETE_EMPTY
+            /* Disable the transmitter to prevent another empty interrupt. */
+            mb->port->serial_enable(mb->port_ctx, true, false);
+#endif
+            mb->ser.tx_state = TX_IDLE;
+        }
+        break;
+    }
+    return need_poll;
+}
+
+static bool rtu_on_timer(mb_t *mb)
+{
+    bool need_poll = false;
+
+    switch (mb->ser.rx_state)
+    {
+    case RX_INIT:
+        /* Start-up finished. */
+        need_poll = mb_port_post_event(mb, MB_EV_READY);
+        break;
+
+    case RX_RCV:
+        /* t3.5 after the last character: the frame is complete. */
+        need_poll = mb_port_post_event(mb, MB_EV_FRAME_RECEIVED);
+        break;
+
+    case RX_ERROR:
+    default:
+        /* Oversized frame finished, or a late timer interrupt. */
+        break;
+    }
+    mb->port->timer_disable(mb->port_ctx);
+    mb->ser.rx_state = RX_IDLE;
+    return need_poll;
+}
+
+const mb_transport_t mb_rtu_transport = {
+    .init = rtu_init,
+    .start = rtu_start,
+    .stop = rtu_stop,
+    .close = rtu_close,
+    .receive = rtu_receive,
+    .send = rtu_send,
+    .on_rx = rtu_on_rx,
+    .on_tx_empty = rtu_on_tx_empty,
+    .on_timer = rtu_on_timer,
+};
+
+#endif

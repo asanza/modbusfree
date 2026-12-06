@@ -1,4 +1,12 @@
-/* 
+/*
+ * modbusfree: Modbus RTU/ASCII/TCP server stack for embedded systems.
+ *
+ * Copyright (c) 2026 Diego Asanza
+ * SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+ *
+ * Licensed under the Apache License, Version 2.0 (see LICENSE). This file is
+ * derived from FreeModbus, whose code remains under the following notice:
+ *
  * FreeModbus Libary: A portable Modbus implementation for Modbus ASCII/RTU.
  * Copyright (c) 2006-2018 Christian Walter <cwalter@embedded-solutions.at>
  * All rights reserved.
@@ -27,95 +35,47 @@
  *
  */
 
-/* ----------------------- System includes ----------------------------------*/
-#include "stdlib.h"
-#include "string.h"
+#include "mb_internal.h"
 
-/* ----------------------- Platform includes --------------------------------*/
-#include "port.h"
+/* FC04 Read Input Registers: fc, address(2), count(2) */
+#define READ_ADDR_OFF (MB_PDU_DATA_OFF)
+#define READ_COUNT_OFF (MB_PDU_DATA_OFF + 2)
+#define READ_SIZE 4
+#define READ_COUNT_MAX 0x007D
 
-/* ----------------------- Modbus includes ----------------------------------*/
-#include "mb.h"
-#include "mbframe.h"
-#include "mbproto.h"
-#include "mbconfig.h"
+/* Response: fc, bytes(1), values */
+#define RSP_BYTES_OFF (MB_PDU_DATA_OFF)
+#define RSP_VALUES_OFF (MB_PDU_DATA_OFF + 1)
 
-/* ----------------------- Defines ------------------------------------------*/
-#define MB_PDU_FUNC_READ_ADDR_OFF           ( MB_PDU_DATA_OFF )
-#define MB_PDU_FUNC_READ_REGCNT_OFF         ( MB_PDU_DATA_OFF + 2 )
-#define MB_PDU_FUNC_READ_SIZE               ( 4 )
-#define MB_PDU_FUNC_READ_REGCNT_MAX         ( 0x007D )
-
-#define MB_PDU_FUNC_READ_RSP_BYTECNT_OFF    ( MB_PDU_DATA_OFF )
-
-/* ----------------------- Static functions ---------------------------------*/
-eMBException    prveMBError2Exception( eMBErrorCode eErrorCode );
-
-/* ----------------------- Start implementation -----------------------------*/
-#if MB_FUNC_READ_INPUT_ENABLED > 0
-
-eMBException
-eMBFuncReadInputRegister( UCHAR * pucFrame, USHORT * usLen )
+#if MB_FUNC_READ_INPUT_ENABLED
+mb_exception_t mb_func_read_input_registers(mb_t *mb, uint8_t *pdu, uint16_t *len)
 {
-    USHORT          usRegAddress;
-    USHORT          usRegCount;
-    UCHAR          *pucFrameCur;
-
-    eMBException    eStatus = MB_EX_NONE;
-    eMBErrorCode    eRegStatus;
-
-    if( *usLen == ( MB_PDU_FUNC_READ_SIZE + MB_PDU_SIZE_MIN ) )
+    if (mb->callbacks == NULL || mb->callbacks->input == NULL)
     {
-        usRegAddress = ( USHORT )( pucFrame[MB_PDU_FUNC_READ_ADDR_OFF] << 8 );
-        usRegAddress |= ( USHORT )( pucFrame[MB_PDU_FUNC_READ_ADDR_OFF + 1] );
-        usRegAddress++;
-
-        usRegCount = ( USHORT )( pucFrame[MB_PDU_FUNC_READ_REGCNT_OFF] << 8 );
-        usRegCount |= ( USHORT )( pucFrame[MB_PDU_FUNC_READ_REGCNT_OFF + 1] );
-
-        /* Check if the number of registers to read is valid. If not
-         * return Modbus illegal data value exception. 
-         */
-        if( ( usRegCount >= 1 )
-            && ( usRegCount < MB_PDU_FUNC_READ_REGCNT_MAX ) )
-        {
-            /* Set the current PDU data pointer to the beginning. */
-            pucFrameCur = &pucFrame[MB_PDU_FUNC_OFF];
-            *usLen = MB_PDU_FUNC_OFF;
-
-            /* First byte contains the function code. */
-            *pucFrameCur++ = MB_FUNC_READ_INPUT_REGISTER;
-            *usLen += 1;
-
-            /* Second byte in the response contain the number of bytes. */
-            *pucFrameCur++ = ( UCHAR )( usRegCount * 2 );
-            *usLen += 1;
-
-            eRegStatus =
-                eMBRegInputCB( pucFrameCur, usRegAddress, usRegCount );
-
-            /* If an error occured convert it into a Modbus exception. */
-            if( eRegStatus != MB_ENOERR )
-            {
-                eStatus = prveMBError2Exception( eRegStatus );
-            }
-            else
-            {
-                *usLen += usRegCount * 2;
-            }
-        }
-        else
-        {
-            eStatus = MB_EX_ILLEGAL_DATA_VALUE;
-        }
+        return MB_EX_ILLEGAL_FUNCTION;
     }
-    else
+    if (*len != MB_PDU_SIZE_MIN + READ_SIZE)
     {
-        /* Can't be a valid read input register request because the length
-         * is incorrect. */
-        eStatus = MB_EX_ILLEGAL_DATA_VALUE;
+        return MB_EX_ILLEGAL_DATA_VALUE;
     }
-    return eStatus;
+    uint16_t address = mb_get_u16(&pdu[READ_ADDR_OFF]);
+    uint16_t count = mb_get_u16(&pdu[READ_COUNT_OFF]);
+    if (count < 1 || count > READ_COUNT_MAX)
+    {
+        return MB_EX_ILLEGAL_DATA_VALUE;
+    }
+    if (!mb_address_range_ok(address, count))
+    {
+        return MB_EX_ILLEGAL_DATA_ADDRESS;
+    }
+    mb_err_t status =
+        mb->callbacks->input(mb->user, &pdu[RSP_VALUES_OFF], (uint16_t)(address + 1), count);
+    if (status != MB_OK)
+    {
+        return mb_error_to_exception(status);
+    }
+    pdu[RSP_BYTES_OFF] = (uint8_t)(count * 2);
+    *len = (uint16_t)(RSP_VALUES_OFF + count * 2);
+    return MB_EX_NONE;
 }
-
 #endif

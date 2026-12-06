@@ -1,4 +1,12 @@
-/* 
+/*
+ * modbusfree: Modbus RTU/ASCII/TCP server stack for embedded systems.
+ *
+ * Copyright (c) 2026 Diego Asanza
+ * SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+ *
+ * Licensed under the Apache License, Version 2.0 (see LICENSE). This file is
+ * derived from FreeModbus, whose code remains under the following notice:
+ *
  * FreeModbus Libary: A portable Modbus implementation for Modbus ASCII/RTU.
  * Copyright (c) 2006-2018 Christian Walter <cwalter@embedded-solutions.at>
  * All rights reserved.
@@ -27,61 +35,56 @@
  *
  */
 
-/* ----------------------- System includes ----------------------------------*/
-#include "stdlib.h"
-#include "string.h"
+#include "mb_internal.h"
 
-/* ----------------------- Platform includes --------------------------------*/
-#include "port.h"
+#include <string.h>
 
-/* ----------------------- Modbus includes ----------------------------------*/
-#include "mb.h"
-#include "mbframe.h"
-#include "mbproto.h"
-#include "mbconfig.h"
+#if MB_FUNC_OTHER_REP_SLAVEID_ENABLED
 
-#if MB_FUNC_OTHER_REP_SLAVEID_ENABLED > 0
-
-/* ----------------------- Static variables ---------------------------------*/
-static UCHAR    ucMBSlaveID[MB_FUNC_OTHER_REP_SLAVEID_BUF];
-static USHORT   usMBSlaveIDLen;
-
-/* ----------------------- Start implementation -----------------------------*/
-
-eMBErrorCode
-eMBSetSlaveID( UCHAR ucSlaveID, BOOL xIsRunning,
-               UCHAR const *pucAdditional, USHORT usAdditionalLen )
+mb_err_t mb_set_slave_id(mb_t *mb, uint8_t slave_id, bool is_running, const uint8_t *additional,
+                         uint16_t additional_len)
 {
-    eMBErrorCode    eStatus = MB_ENOERR;
-
-    /* the first byte and second byte in the buffer is reserved for
-     * the parameter ucSlaveID and the running flag. The rest of
-     * the buffer is available for additional data. */
-    if( usAdditionalLen + 2 <= MB_FUNC_OTHER_REP_SLAVEID_BUF )
+    if (mb == NULL || (additional == NULL && additional_len > 0))
     {
-        usMBSlaveIDLen = 0;
-        ucMBSlaveID[usMBSlaveIDLen++] = ucSlaveID;
-        ucMBSlaveID[usMBSlaveIDLen++] = ( UCHAR )( xIsRunning ? 0xFF : 0x00 );
-        if( usAdditionalLen > 0 )
-        {
-            memcpy( &ucMBSlaveID[usMBSlaveIDLen], pucAdditional,
-                    ( size_t )usAdditionalLen );
-            usMBSlaveIDLen += usAdditionalLen;
-        }
+        return MB_EINVAL;
     }
-    else
+    /* slave id and run indicator come first */
+    if ((uint32_t)additional_len + 2 > MB_FUNC_OTHER_REP_SLAVEID_BUF)
     {
-        eStatus = MB_ENORES;
+        return MB_ENORES;
     }
-    return eStatus;
+    uint16_t len = 0;
+    mb->slave_id[len++] = slave_id;
+    mb->slave_id[len++] = (uint8_t)(is_running ? 0xFF : 0x00);
+    if (additional_len > 0)
+    {
+        memcpy(&mb->slave_id[len], additional, additional_len);
+        len = (uint16_t)(len + additional_len);
+    }
+    mb->slave_id_len = len;
+    return MB_OK;
 }
 
-eMBException
-eMBFuncReportSlaveID( UCHAR * pucFrame, USHORT * usLen )
+/* Response: fc, bytes(1), slave id, run indicator, additional data */
+mb_exception_t mb_func_report_slave_id(mb_t *mb, uint8_t *pdu, uint16_t *len)
 {
-    memcpy( &pucFrame[MB_PDU_DATA_OFF], &ucMBSlaveID[0], ( size_t )usMBSlaveIDLen );
-    *usLen = ( USHORT )( MB_PDU_DATA_OFF + usMBSlaveIDLen );
+    pdu[MB_PDU_DATA_OFF] = (uint8_t)mb->slave_id_len;
+    memcpy(&pdu[MB_PDU_DATA_OFF + 1], mb->slave_id, mb->slave_id_len);
+    *len = (uint16_t)(MB_PDU_DATA_OFF + 1 + mb->slave_id_len);
     return MB_EX_NONE;
+}
+
+#else
+
+mb_err_t mb_set_slave_id(mb_t *mb, uint8_t slave_id, bool is_running, const uint8_t *additional,
+                         uint16_t additional_len)
+{
+    (void)mb;
+    (void)slave_id;
+    (void)is_running;
+    (void)additional;
+    (void)additional_len;
+    return MB_EINVAL;
 }
 
 #endif

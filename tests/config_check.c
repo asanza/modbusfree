@@ -1,0 +1,128 @@
+/*
+ * Copyright (c) 2026 Diego Asanza
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Built against reduced configurations (see CMakeLists.txt): checks that
+ * every combination compiles cleanly, links, and that each enabled mode can
+ * be initialised, polled and closed.
+ */
+#include "modbusfree.h"
+
+#include <stdio.h>
+
+static bool ok_init(void *ctx, uint32_t baud, uint8_t bits, mb_parity_t parity, uint8_t stop)
+{
+    (void)ctx;
+    (void)baud;
+    (void)bits;
+    (void)parity;
+    (void)stop;
+    return true;
+}
+static void enable(void *ctx, bool rx, bool tx)
+{
+    (void)ctx;
+    (void)rx;
+    (void)tx;
+}
+static bool get_byte(void *ctx, uint8_t *b)
+{
+    (void)ctx;
+    *b = 0;
+    return true;
+}
+static bool put_byte(void *ctx, uint8_t b)
+{
+    (void)ctx;
+    (void)b;
+    return true;
+}
+static bool timer_init(void *ctx, uint16_t t)
+{
+    (void)ctx;
+    (void)t;
+    return true;
+}
+static void timer_noop(void *ctx)
+{
+    (void)ctx;
+}
+static bool tcp_init(void *ctx, uint16_t port)
+{
+    (void)ctx;
+    (void)port;
+    return true;
+}
+static bool tcp_get(void *ctx, uint8_t **adu, uint16_t *len)
+{
+    (void)ctx;
+    (void)adu;
+    (void)len;
+    return false;
+}
+static bool tcp_send(void *ctx, const uint8_t *adu, uint16_t len)
+{
+    (void)ctx;
+    (void)adu;
+    (void)len;
+    return true;
+}
+
+static const mb_port_ops_t ops = {
+    .serial_init = ok_init,
+    .serial_enable = enable,
+    .serial_get_byte = get_byte,
+    .serial_put_byte = put_byte,
+    .timer_init = timer_init,
+    .timer_enable = timer_noop,
+    .timer_disable = timer_noop,
+    .tcp_init = tcp_init,
+    .tcp_get_request = tcp_get,
+    .tcp_send_response = tcp_send,
+};
+
+static int check_mode(mb_mode_t mode)
+{
+    mb_t mb;
+    mb_config_t cfg = {
+        .mode = mode,
+        .port = &ops,
+        .slave_address = 1,
+        .baud_rate = 9600,
+    };
+    if (mb_init(&mb, &cfg) != MB_OK || mb_enable(&mb) != MB_OK)
+    {
+        return 1;
+    }
+    for (int i = 0; i < 3; i++)
+    {
+        (void)mb_port_on_rx(&mb);
+        (void)mb_port_on_timer(&mb);
+        (void)mb_poll(&mb);
+    }
+    (void)mb_set_slave_id(&mb, 1, true, NULL, 0);
+    if (mb_disable(&mb) != MB_OK || mb_close(&mb) != MB_OK)
+    {
+        return 1;
+    }
+    return 0;
+}
+
+int main(void)
+{
+    int failures = 0;
+    uint8_t bits[2] = {0, 0};
+    mb_util_set_bits(bits, 3, 4, 0xF);
+    failures += mb_util_get_bits(bits, 3, 4) == 0xF ? 0 : 1;
+#if MB_RTU_ENABLED
+    failures += check_mode(MB_MODE_RTU);
+#endif
+#if MB_ASCII_ENABLED
+    failures += check_mode(MB_MODE_ASCII);
+#endif
+#if MB_TCP_ENABLED
+    failures += check_mode(MB_MODE_TCP);
+#endif
+    printf("%s\n", failures == 0 ? "OK" : "FAIL");
+    return failures;
+}

@@ -1,0 +1,14 @@
+modbusfree
+Copyright (c) 2026 Diego Asanza
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It is derived from FreeModbus (https://www.embedded-solutions.at/en/freemodbus/),
+Copyright (c) 2006-2018 Christian Walter, which is distributed under the
+BSD 3-Clause license (see LICENSES/BSD-3-Clause.txt). Files derived from
+FreeModbus carry its copyright notice and license terms, which continue to
+apply to the code that came from it.
+
+The FreeModbus code includes contributions from the FreeModbus community:
+Karl Palsson, Michael Curry, Christian Meusel, Alexey Blagirev,
+Arend Lammertink, Mario Malenica, Petr, PaulFirs, Spider and 94xhn.

@@ -1,4 +1,12 @@
-/* 
+/*
+ * modbusfree: Modbus RTU/ASCII/TCP server stack for embedded systems.
+ *
+ * Copyright (c) 2026 Diego Asanza
+ * SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+ *
+ * Licensed under the Apache License, Version 2.0 (see LICENSE). This file is
+ * derived from FreeModbus, whose code remains under the following notice:
+ *
  * FreeModbus Libary: A portable Modbus implementation for Modbus ASCII/RTU.
  * Copyright (c) 2006-2018 Christian Walter <cwalter@embedded-solutions.at>
  * All rights reserved.
@@ -27,131 +35,103 @@
  *
  */
 
-/* ----------------------- System includes ----------------------------------*/
-#include "stdlib.h"
-#include "string.h"
+#include "mb_internal.h"
 
-/* ----------------------- Platform includes --------------------------------*/
-#include "port.h"
+#if MB_TCP_ENABLED
 
-/* ----------------------- Modbus includes ----------------------------------*/
-#include "mb.h"
-#include "mbconfig.h"
-#include "mbtcp.h"
-#include "mbframe.h"
-#include "mbport.h"
+/* MBAP header: transaction id, protocol id, length, unit id. */
+#define MBAP_TID 0
+#define MBAP_PID 2
+#define MBAP_LEN 4
+#define MBAP_UID 6
+#define MBAP_SIZE 7
+#define MBAP_PROTOCOL_ID 0
 
-#if MB_TCP_ENABLED > 0
-
-/* ----------------------- Defines ------------------------------------------*/
-
-/* ----------------------- MBAP Header --------------------------------------*/
-/*
- *
- * <------------------------ MODBUS TCP/IP ADU(1) ------------------------->
- *              <----------- MODBUS PDU (1') ---------------->
- *  +-----------+---------------+------------------------------------------+
- *  | TID | PID | Length | UID  |Code | Data                               |
- *  +-----------+---------------+------------------------------------------+
- *  |     |     |        |      |                                           
- * (2)   (3)   (4)      (5)    (6)                                          
- *
- * (2)  ... MB_TCP_TID          = 0 (Transaction Identifier - 2 Byte) 
- * (3)  ... MB_TCP_PID          = 2 (Protocol Identifier - 2 Byte)
- * (4)  ... MB_TCP_LEN          = 4 (Number of bytes - 2 Byte)
- * (5)  ... MB_TCP_UID          = 6 (Unit Identifier - 1 Byte)
- * (6)  ... MB_TCP_FUNC         = 7 (Modbus Function Code)
- *
- * (1)  ... Modbus TCP/IP Application Data Unit
- * (1') ... Modbus Protocol Data Unit
- */
-
-#define MB_TCP_TID          0
-#define MB_TCP_PID          2
-#define MB_TCP_LEN          4
-#define MB_TCP_UID          6
-#define MB_TCP_FUNC         7
-
-#define MB_TCP_PROTOCOL_ID  0   /* 0 = Modbus Protocol */
-
-
-/* ----------------------- Start implementation -----------------------------*/
-eMBErrorCode
-eMBTCPDoInit( USHORT ucTCPPort )
+static mb_err_t tcp_init(mb_t *mb, const mb_config_t *config)
 {
-    eMBErrorCode    eStatus = MB_ENOERR;
+    uint16_t tcp_port = config->tcp_port != 0 ? config->tcp_port : MB_TCP_PORT_DEFAULT;
+    return mb->port->tcp_init(mb->port_ctx, tcp_port) ? MB_OK : MB_EPORTERR;
+}
 
-    if( xMBTCPPortInit( ucTCPPort ) == FALSE )
+static void tcp_start(mb_t *mb)
+{
+    (void)mb;
+}
+
+static void tcp_stop(mb_t *mb)
+{
+    if (mb->port->tcp_disable != NULL)
     {
-        eStatus = MB_EPORTERR;
+        mb->port->tcp_disable(mb->port_ctx);
     }
-    return eStatus;
 }
 
-void
-eMBTCPStart( void )
+static void tcp_close(mb_t *mb)
 {
-}
-
-void
-eMBTCPStop( void )
-{
-    /* Make sure that no more clients are connected. */
-    vMBTCPPortDisable( );
-}
-
-eMBErrorCode
-eMBTCPReceive( UCHAR * pucRcvAddress, UCHAR ** ppucFrame, USHORT * pusLength )
-{
-    eMBErrorCode    eStatus = MB_EIO;
-    UCHAR          *pucMBTCPFrame;
-    USHORT          usLength;
-    USHORT          usPID;
-
-    if( xMBTCPPortGetRequest( &pucMBTCPFrame, &usLength ) != FALSE )
+    if (mb->port->tcp_close != NULL)
     {
-        usPID = pucMBTCPFrame[MB_TCP_PID] << 8U;
-        usPID |= pucMBTCPFrame[MB_TCP_PID + 1];
-
-        if( usPID == MB_TCP_PROTOCOL_ID )
-        {
-            *ppucFrame = &pucMBTCPFrame[MB_TCP_FUNC];
-            *pusLength = usLength - MB_TCP_FUNC;
-            eStatus = MB_ENOERR;
-
-            /* Modbus TCP does not use any addresses. Fake the source address such
-             * that the processing part deals with this frame.
-             */
-            *pucRcvAddress = MB_TCP_PSEUDO_ADDRESS;
-        }
+        mb->port->tcp_close(mb->port_ctx);
     }
-    else
-    {
-        eStatus = MB_EIO;
-    }
-    return eStatus;
 }
 
-eMBErrorCode
-eMBTCPSend( UCHAR _unused, const UCHAR * pucFrame, USHORT usLength )
+static mb_err_t tcp_receive(mb_t *mb, uint8_t *address, uint8_t **pdu, uint16_t *len)
 {
-    eMBErrorCode    eStatus = MB_ENOERR;
-    UCHAR          *pucMBTCPFrame = ( UCHAR * ) pucFrame - MB_TCP_FUNC;
-    USHORT          usTCPLength = usLength + MB_TCP_FUNC;
+    uint8_t *adu = NULL;
+    uint16_t adu_len = 0;
 
-    /* The MBAP header is already initialized because the caller calls this
-     * function with the buffer returned by the previous call. Therefore we 
-     * only have to update the length in the header. Note that the length 
-     * header includes the size of the Modbus PDU and the UID Byte. Therefore 
-     * the length is usLength plus one.
-     */
-    pucMBTCPFrame[MB_TCP_LEN] = ( usLength + 1 ) >> 8U;
-    pucMBTCPFrame[MB_TCP_LEN + 1] = ( usLength + 1 ) & 0xFF;
-    if( xMBTCPPortSendResponse( pucMBTCPFrame, usTCPLength ) == FALSE )
+    if (!mb->port->tcp_get_request(mb->port_ctx, &adu, &adu_len) || adu == NULL)
     {
-        eStatus = MB_EIO;
+        return MB_EIO;
     }
-    return eStatus;
+    /* Header plus at least a function code, and a PDU that fits. */
+    if (adu_len < MBAP_SIZE + MB_PDU_SIZE_MIN || adu_len > MBAP_SIZE + MB_PDU_SIZE_MAX)
+    {
+        return MB_EIO;
+    }
+    if (mb_get_u16(&adu[MBAP_PID]) != MBAP_PROTOCOL_ID)
+    {
+        return MB_EIO;
+    }
+    /* The length field counts the unit id and the PDU. */
+    if (mb_get_u16(&adu[MBAP_LEN]) != adu_len - (MBAP_SIZE - 1))
+    {
+        return MB_EIO;
+    }
+
+    *pdu = &adu[MBAP_SIZE];
+    *len = (uint16_t)(adu_len - MBAP_SIZE);
+    /* TCP has no slave address: answer every unit id. */
+    *address = MB_TCP_PSEUDO_ADDRESS;
+    return MB_OK;
 }
+
+static mb_err_t tcp_send(mb_t *mb, uint8_t address, uint8_t *pdu, uint16_t len)
+{
+    (void)address;
+    MB_ASSERT(len <= MB_PDU_SIZE_MAX);
+
+    /* The response replaces the request in the port's buffer, so the
+     * transaction id, protocol id and unit id are already in place. */
+    uint8_t *adu = pdu - MBAP_SIZE;
+    uint16_t mbap_len = (uint16_t)(len + 1);
+    adu[MBAP_LEN] = (uint8_t)(mbap_len >> 8);
+    adu[MBAP_LEN + 1] = (uint8_t)(mbap_len & 0xFF);
+
+    if (!mb->port->tcp_send_response(mb->port_ctx, adu, (uint16_t)(len + MBAP_SIZE)))
+    {
+        return MB_EIO;
+    }
+    return MB_OK;
+}
+
+/* No interrupt hooks: the TCP port posts MB_EV_FRAME_RECEIVED itself. */
+const mb_transport_t mb_tcp_transport = {
+    .init = tcp_init,
+    .start = tcp_start,
+    .stop = tcp_stop,
+    .close = tcp_close,
+    .receive = tcp_receive,
+    .send = tcp_send,
+};
 
 #endif

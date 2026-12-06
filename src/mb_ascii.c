@@ -1,4 +1,12 @@
-/* 
+/*
+ * modbusfree: Modbus RTU/ASCII/TCP server stack for embedded systems.
+ *
+ * Copyright (c) 2026 Diego Asanza
+ * SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+ *
+ * Licensed under the Apache License, Version 2.0 (see LICENSE). This file is
+ * derived from FreeModbus, whose code remains under the following notice:
+ *
  * FreeModbus Libary: A portable Modbus implementation for Modbus ASCII/RTU.
  * Copyright (c) 2006-2018 Christian Walter <cwalter@embedded-solutions.at>
  * All rights reserved.
@@ -27,458 +35,345 @@
  *
  */
 
-/* ----------------------- System includes ----------------------------------*/
-#include "stdlib.h"
-#include "string.h"
+#include "mb_internal.h"
 
-/* ----------------------- Platform includes --------------------------------*/
-#include "port.h"
+#if MB_ASCII_ENABLED
 
-/* ----------------------- Modbus includes ----------------------------------*/
-#include "mb.h"
-#include "mbconfig.h"
-#include "mbascii.h"
-#include "mbframe.h"
+#define ASCII_START ':'
+#define ASCII_CR '\r'
+#define ASCII_LF '\n'
+#define ASCII_SIZE_MIN 3 /* address + function code + LRC */
+#define ASCII_SIZE_MAX (1 + MB_PDU_SIZE_MAX + 1)
+#define ASCII_ADDR_OFF 0
+#define ASCII_PDU_OFF 1
+#define ASCII_SIZE_LRC 1
 
-#include "mbcrc.h"
-#include "mbport.h"
+#if ASCII_SIZE_MAX + 1 > MB_SER_BUF_SIZE
+#error "serial buffer too small for ASCII"
+#endif
 
-#if MB_ASCII_ENABLED > 0
-
-/* ----------------------- Defines ------------------------------------------*/
-#define MB_ASCII_DEFAULT_CR     '\r'    /*!< Default CR character for Modbus ASCII. */
-#define MB_ASCII_DEFAULT_LF     '\n'    /*!< Default LF character for Modbus ASCII. */
-#define MB_SER_PDU_SIZE_MIN     3       /*!< Minimum size of a Modbus ASCII frame. */
-#define MB_SER_PDU_SIZE_MAX     256     /*!< Maximum size of a Modbus ASCII frame. */
-#define MB_SER_PDU_SIZE_LRC     1       /*!< Size of LRC field in PDU. */
-#define MB_SER_PDU_ADDR_OFF     0       /*!< Offset of slave address in Ser-PDU. */
-#define MB_SER_PDU_PDU_OFF      1       /*!< Offset of Modbus-PDU in Ser-PDU. */
-
-/* ----------------------- Type definitions ---------------------------------*/
-typedef enum
+enum
 {
-    STATE_RX_IDLE,              /*!< Receiver is in idle state. */
-    STATE_RX_RCV,               /*!< Frame is beeing received. */
-    STATE_RX_WAIT_EOF           /*!< Wait for End of Frame. */
-} eMBRcvState;
+    RX_IDLE,    /* waiting for ':' */
+    RX_RCV,     /* receiving hex characters */
+    RX_WAIT_EOF /* CR received, waiting for LF */
+};
 
-typedef enum
+enum
 {
-    STATE_TX_IDLE,              /*!< Transmitter is in idle state. */
-    STATE_TX_START,             /*!< Starting transmission (':' sent). */
-    STATE_TX_DATA,              /*!< Sending of data (Address, Data, LRC). */
-    STATE_TX_END,               /*!< End of transmission. */
-    STATE_TX_NOTIFY             /*!< Notify sender that the frame has been sent. */
-} eMBSndState;
+    TX_IDLE,
+    TX_START, /* send ':' */
+    TX_DATA,  /* send address, PDU and LRC as hex */
+    TX_END,   /* send LF (CR is sent at the end of TX_DATA) */
+    TX_NOTIFY /* last character handed to the UART */
+};
 
-typedef enum
+enum
 {
-    BYTE_HIGH_NIBBLE,           /*!< Character for high nibble of byte. */
-    BYTE_LOW_NIBBLE             /*!< Character for low nibble of byte. */
-} eMBBytePos;
+    NIBBLE_HIGH,
+    NIBBLE_LOW
+};
 
-/* ----------------------- Static functions ---------------------------------*/
-static UCHAR    prvucMBCHAR2BIN( UCHAR ucCharacter );
+#define INVALID_CHAR 0xFF
 
-static UCHAR    prvucMBBIN2CHAR( UCHAR ucByte );
-
-static UCHAR    prvucMBLRC( UCHAR * pucFrame, USHORT usLen );
-
-/* ----------------------- Static variables ---------------------------------*/
-static volatile eMBSndState eSndState;
-static volatile eMBRcvState eRcvState;
-
-/* We reuse the Modbus RTU buffer because only one buffer is needed and the
- * RTU buffer is bigger. */
-extern volatile UCHAR ucRTUBuf[];
-static volatile UCHAR *ucASCIIBuf = ucRTUBuf;
-
-static volatile USHORT usRcvBufferPos;
-static volatile eMBBytePos eBytePos;
-
-static volatile UCHAR *pucSndBufferCur;
-static volatile USHORT usSndBufferCount;
-
-static volatile UCHAR ucMBLFCharacter;
-
-/* ----------------------- Start implementation -----------------------------*/
-eMBErrorCode
-eMBASCIIInit( UCHAR ucSlaveAddress, UCHAR ucPort, ULONG ulBaudRate, eMBParity eParity, UCHAR ucStopBits )
+static uint8_t char_to_bin(uint8_t c)
 {
-    eMBErrorCode    eStatus = MB_ENOERR;
-    ( void )ucSlaveAddress;
-    
-    ENTER_CRITICAL_SECTION(  );
-    ucMBLFCharacter = MB_ASCII_DEFAULT_LF;
-
-    if( xMBPortSerialInit( ucPort, ulBaudRate, 7, eParity, ucStopBits ) != TRUE )
+    if (c >= '0' && c <= '9')
     {
-        eStatus = MB_EPORTERR;
+        return (uint8_t)(c - '0');
     }
-    else if( xMBPortTimersInit( MB_ASCII_TIMEOUT_SEC * 20000UL ) != TRUE )
+    if (c >= 'A' && c <= 'F')
     {
-        eStatus = MB_EPORTERR;
+        return (uint8_t)(c - 'A' + 10);
     }
-
-    EXIT_CRITICAL_SECTION(  );
-
-    return eStatus;
-}
-
-void
-eMBASCIIStart( void )
-{
-    ENTER_CRITICAL_SECTION(  );
-    vMBPortSerialEnable( TRUE, FALSE );
-    eRcvState = STATE_RX_IDLE;
-    EXIT_CRITICAL_SECTION(  );
-
-    /* No special startup required for ASCII. */
-    ( void )xMBPortEventPost( EV_READY );
-}
-
-void
-eMBASCIIStop( void )
-{
-    ENTER_CRITICAL_SECTION(  );
-    vMBPortSerialEnable( FALSE, FALSE );
-    vMBPortTimersDisable(  );
-    EXIT_CRITICAL_SECTION(  );
-}
-
-eMBErrorCode
-eMBASCIIReceive( UCHAR * pucRcvAddress, UCHAR ** pucFrame, USHORT * pusLength )
-{
-    eMBErrorCode    eStatus = MB_ENOERR;
-
-    ENTER_CRITICAL_SECTION(  );
-    assert( usRcvBufferPos < MB_SER_PDU_SIZE_MAX );
-
-    /* Length and CRC check */
-    if( ( usRcvBufferPos >= MB_SER_PDU_SIZE_MIN )
-        && ( prvucMBLRC( ( UCHAR * ) ucASCIIBuf, usRcvBufferPos ) == 0 ) )
+    if (c >= 'a' && c <= 'f')
     {
-        /* Save the address field. All frames are passed to the upper layed
-         * and the decision if a frame is used is done there.
-         */
-        *pucRcvAddress = ucASCIIBuf[MB_SER_PDU_ADDR_OFF];
+        return (uint8_t)(c - 'a' + 10);
+    }
+    return INVALID_CHAR;
+}
 
-        /* Total length of Modbus-PDU is Modbus-Serial-Line-PDU minus
-         * size of address field and CRC checksum.
-         */
-        *pusLength = ( USHORT )( usRcvBufferPos - MB_SER_PDU_PDU_OFF - MB_SER_PDU_SIZE_LRC );
+static uint8_t bin_to_char(uint8_t nibble)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    return (uint8_t)hex[nibble & 0x0F];
+}
 
-        /* Return the start of the Modbus PDU to the caller. */
-        *pucFrame = ( UCHAR * ) & ucASCIIBuf[MB_SER_PDU_PDU_OFF];
+static uint8_t lrc(const uint8_t *data, uint16_t len)
+{
+    uint8_t sum = 0;
+    while (len-- > 0)
+    {
+        sum = (uint8_t)(sum + *data++);
+    }
+    return (uint8_t)(-sum);
+}
+
+static mb_err_t ascii_init(mb_t *mb, const mb_config_t *config)
+{
+    mb_err_t status = MB_OK;
+    uint8_t stop_bits = config->stop_bits != 0 ? config->stop_bits : 1;
+
+    mb_enter_critical(mb);
+    if (!mb->port->serial_init(mb->port_ctx, config->baud_rate, 7, config->parity, stop_bits) ||
+        !mb->port->timer_init(mb->port_ctx, (uint16_t)(MB_ASCII_TIMEOUT_SEC * 20000UL)))
+    {
+        status = MB_EPORTERR;
+    }
+    mb_exit_critical(mb);
+    return status;
+}
+
+static void ascii_start(mb_t *mb)
+{
+    mb_enter_critical(mb);
+    mb->ser.rx_state = RX_IDLE;
+    mb->ser.tx_state = TX_IDLE;
+    mb->port->serial_enable(mb->port_ctx, true, false);
+    mb_exit_critical(mb);
+    (void)mb_port_post_event(mb, MB_EV_READY);
+}
+
+static void ascii_stop(mb_t *mb)
+{
+    mb_enter_critical(mb);
+    mb->port->serial_enable(mb->port_ctx, false, false);
+    mb->port->timer_disable(mb->port_ctx);
+    mb_exit_critical(mb);
+}
+
+static void ascii_close(mb_t *mb)
+{
+    if (mb->port->serial_close != NULL)
+    {
+        mb->port->serial_close(mb->port_ctx);
+    }
+    if (mb->port->timer_close != NULL)
+    {
+        mb->port->timer_close(mb->port_ctx);
+    }
+}
+
+static mb_err_t ascii_receive(mb_t *mb, uint8_t *address, uint8_t **pdu, uint16_t *len)
+{
+    mb_err_t status = MB_OK;
+
+    mb_enter_critical(mb);
+    uint16_t pos = mb->ser.rx_pos;
+    if (pos >= ASCII_SIZE_MIN && pos <= ASCII_SIZE_MAX && lrc(mb->ser.buf, pos) == 0)
+    {
+        *address = mb->ser.buf[ASCII_ADDR_OFF];
+        *len = (uint16_t)(pos - ASCII_PDU_OFF - ASCII_SIZE_LRC);
+        *pdu = &mb->ser.buf[ASCII_PDU_OFF];
     }
     else
     {
-        eStatus = MB_EIO;
+        status = MB_EIO;
     }
-    EXIT_CRITICAL_SECTION(  );
-    return eStatus;
+    mb_exit_critical(mb);
+    return status;
 }
 
-eMBErrorCode
-eMBASCIISend( UCHAR ucSlaveAddress, const UCHAR * pucFrame, USHORT usLength )
+static mb_err_t ascii_send(mb_t *mb, uint8_t address, uint8_t *pdu, uint16_t len)
 {
-    eMBErrorCode    eStatus = MB_ENOERR;
-    UCHAR           usLRC;
+    mb_err_t status = MB_OK;
 
-    ENTER_CRITICAL_SECTION(  );
-    /* Check if the receiver is still in idle state. If not we where too
-     * slow with processing the received frame and the master sent another
-     * frame on the network. We have to abort sending the frame.
-     */
-    if( eRcvState == STATE_RX_IDLE )
+    /* The PDU is in place in the receive buffer, after the address. */
+    (void)pdu;
+    MB_ASSERT(pdu == &mb->ser.buf[ASCII_PDU_OFF] && len <= MB_PDU_SIZE_MAX);
+    mb_enter_critical(mb);
+    if (mb->ser.rx_state == RX_IDLE)
     {
-        /* First byte before the Modbus-PDU is the slave address. */
-        pucSndBufferCur = ( UCHAR * ) pucFrame - 1;
-        usSndBufferCount = 1;
+        uint8_t *buf = mb->ser.buf;
+        uint16_t count = (uint16_t)(len + 1);
+        buf[ASCII_ADDR_OFF] = address;
+        uint8_t sum = lrc(buf, count);
+        buf[count++] = sum;
 
-        /* Now copy the Modbus-PDU into the Modbus-Serial-Line-PDU. */
-        pucSndBufferCur[MB_SER_PDU_ADDR_OFF] = ucSlaveAddress;
-        usSndBufferCount += usLength;
-
-        /* Calculate LRC checksum for Modbus-Serial-Line-PDU. */
-        usLRC = prvucMBLRC( ( UCHAR * ) pucSndBufferCur, usSndBufferCount );
-        ucASCIIBuf[usSndBufferCount++] = usLRC;
-
-        /* Activate the transmitter. */
-        eSndState = STATE_TX_START;
-        vMBPortSerialEnable( FALSE, TRUE );
+        mb->ser.tx_cur = buf;
+        mb->ser.tx_count = count;
+        mb->ser.tx_state = TX_START;
+        mb->port->serial_enable(mb->port_ctx, false, true);
     }
     else
     {
-        eStatus = MB_EIO;
+        status = MB_EIO;
     }
-    EXIT_CRITICAL_SECTION(  );
-    return eStatus;
+    mb_exit_critical(mb);
+    return status;
 }
 
-BOOL
-xMBASCIIReceiveFSM( void )
+/* Drops the frame being received and waits for the next ':'. */
+static void ascii_abort_frame(mb_t *mb)
 {
-    BOOL            xNeedPoll = FALSE;
-    UCHAR           ucByte;
-    UCHAR           ucResult;
+    mb->ser.rx_state = RX_IDLE;
+    mb->port->timer_disable(mb->port_ctx);
+}
 
-    assert( eSndState == STATE_TX_IDLE );
+static void ascii_begin_frame(mb_t *mb)
+{
+    mb->ser.rx_pos = 0;
+    mb->ser.nibble = NIBBLE_HIGH;
+    mb->ser.rx_state = RX_RCV;
+    mb->port->timer_enable(mb->port_ctx);
+}
 
-    ( void )xMBPortSerialGetByte( ( CHAR * ) & ucByte );
-    switch ( eRcvState )
+static bool ascii_on_rx(mb_t *mb)
+{
+    bool need_poll = false;
+    uint8_t byte = 0;
+
+    MB_ASSERT(mb->ser.tx_state == TX_IDLE);
+
+    (void)mb->port->serial_get_byte(mb->port_ctx, &byte);
+
+    switch (mb->ser.rx_state)
     {
-        /* A new character is received. If the character is a ':' the input
-         * buffer is cleared. A CR-character signals the end of the data
-         * block. Other characters are part of the data block and their
-         * ASCII value is converted back to a binary representation.
-         */
-    case STATE_RX_RCV:
-        /* Enable timer for character timeout. */
-        vMBPortTimersEnable(  );
-        if( ucByte == ':' )
+    case RX_RCV:
+        if (byte == ASCII_START)
         {
-            /* Empty receive buffer. */
-            eBytePos = BYTE_HIGH_NIBBLE;
-            usRcvBufferPos = 0;
+            /* A new frame starts: drop the current one. */
+            ascii_begin_frame(mb);
         }
-        else if( ucByte == MB_ASCII_DEFAULT_CR )
+        else if (byte == ASCII_CR)
         {
-            eRcvState = STATE_RX_WAIT_EOF;
+            mb->port->timer_enable(mb->port_ctx);
+            mb->ser.rx_state = RX_WAIT_EOF;
         }
         else
         {
-            ucResult = prvucMBCHAR2BIN( ucByte );
-            switch ( eBytePos )
+            uint8_t value = char_to_bin(byte);
+            uint16_t pos = mb->ser.rx_pos;
+            if (value == INVALID_CHAR)
             {
-                /* High nibble of the byte comes first. We check for
-                 * a buffer overflow here. */
-            case BYTE_HIGH_NIBBLE:
-                if( usRcvBufferPos < MB_SER_PDU_SIZE_MAX )
+                ascii_abort_frame(mb);
+            }
+            else if (mb->ser.nibble == NIBBLE_HIGH)
+            {
+                if (pos < MB_SER_BUF_SIZE)
                 {
-                    ucASCIIBuf[usRcvBufferPos] = ( UCHAR )( ucResult << 4 );
-                    eBytePos = BYTE_LOW_NIBBLE;
-                    break;
+                    mb->ser.buf[pos] = (uint8_t)(value << 4);
+                    mb->ser.nibble = NIBBLE_LOW;
+                    mb->port->timer_enable(mb->port_ctx);
                 }
                 else
                 {
-                    /* not handled in Modbus specification but seems
-                     * a resonable implementation. */
-                    eRcvState = STATE_RX_IDLE;
-                    /* Disable previously activated timer because of error state. */
-                    vMBPortTimersDisable(  );
+                    ascii_abort_frame(mb);
                 }
-                break;
-
-            case BYTE_LOW_NIBBLE:
-                ucASCIIBuf[usRcvBufferPos] |= ucResult;
-                usRcvBufferPos++;
-                eBytePos = BYTE_HIGH_NIBBLE;
-                break;
             }
-        }
-        break;
-
-    case STATE_RX_WAIT_EOF:
-        if( ucByte == ucMBLFCharacter )
-        {
-            /* Disable character timeout timer because all characters are
-             * received. */
-            vMBPortTimersDisable(  );
-            /* Receiver is again in idle state. */
-            eRcvState = STATE_RX_IDLE;
-
-            /* Notify the caller of eMBASCIIReceive that a new frame
-             * was received. */
-            xNeedPoll = xMBPortEventPost( EV_FRAME_RECEIVED );
-        }
-        else if( ucByte == ':' )
-        {
-            /* Empty receive buffer and back to receive state. */
-            eBytePos = BYTE_HIGH_NIBBLE;
-            usRcvBufferPos = 0;
-            eRcvState = STATE_RX_RCV;
-
-            /* Enable timer for character timeout. */
-            vMBPortTimersEnable(  );
-        }
-        else
-        {
-            /* Frame is not okay. Delete entire frame. */
-            eRcvState = STATE_RX_IDLE;
-        }
-        break;
-
-    case STATE_RX_IDLE:
-        if( ucByte == ':' )
-        {
-            /* Enable timer for character timeout. */
-            vMBPortTimersEnable(  );
-            /* Reset the input buffers to store the frame. */
-            usRcvBufferPos = 0;;
-            eBytePos = BYTE_HIGH_NIBBLE;
-            eRcvState = STATE_RX_RCV;
-        }
-        break;
-    }
-
-    return xNeedPoll;
-}
-
-BOOL
-xMBASCIITransmitFSM( void )
-{
-    BOOL            xNeedPoll = FALSE;
-    UCHAR           ucByte;
-
-    assert( eRcvState == STATE_RX_IDLE );
-    switch ( eSndState )
-    {
-        /* Start of transmission. The start of a frame is defined by sending
-         * the character ':'. */
-    case STATE_TX_START:
-        ucByte = ':';
-        xMBPortSerialPutByte( ( CHAR )ucByte );
-        eSndState = STATE_TX_DATA;
-        eBytePos = BYTE_HIGH_NIBBLE;
-        break;
-
-        /* Send the data block. Each data byte is encoded as a character hex
-         * stream with the high nibble sent first and the low nibble sent
-         * last. If all data bytes are exhausted we send a '\r' character
-         * to end the transmission. */
-    case STATE_TX_DATA:
-        if( usSndBufferCount > 0 )
-        {
-            switch ( eBytePos )
+            else
             {
-            case BYTE_HIGH_NIBBLE:
-                ucByte = prvucMBBIN2CHAR( ( UCHAR )( *pucSndBufferCur >> 4 ) );
-                xMBPortSerialPutByte( ( CHAR ) ucByte );
-                eBytePos = BYTE_LOW_NIBBLE;
-                break;
+                mb->ser.buf[pos] = (uint8_t)(mb->ser.buf[pos] | value);
+                mb->ser.rx_pos = (uint16_t)(pos + 1);
+                mb->ser.nibble = NIBBLE_HIGH;
+                mb->port->timer_enable(mb->port_ctx);
+            }
+        }
+        break;
 
-            case BYTE_LOW_NIBBLE:
-                ucByte = prvucMBBIN2CHAR( ( UCHAR )( *pucSndBufferCur & 0x0F ) );
-                xMBPortSerialPutByte( ( CHAR )ucByte );
-                pucSndBufferCur++;
-                eBytePos = BYTE_HIGH_NIBBLE;
-                usSndBufferCount--;
-                break;
+    case RX_WAIT_EOF:
+        if (byte == ASCII_LF)
+        {
+            mb->port->timer_disable(mb->port_ctx);
+            mb->ser.rx_state = RX_IDLE;
+            need_poll = mb_port_post_event(mb, MB_EV_FRAME_RECEIVED);
+        }
+        else if (byte == ASCII_START)
+        {
+            ascii_begin_frame(mb);
+        }
+        else
+        {
+            ascii_abort_frame(mb);
+        }
+        break;
+
+    case RX_IDLE:
+    default:
+        if (byte == ASCII_START)
+        {
+            ascii_begin_frame(mb);
+        }
+        break;
+    }
+    return need_poll;
+}
+
+static bool ascii_on_tx_empty(mb_t *mb)
+{
+    bool need_poll = false;
+
+    MB_ASSERT(mb->ser.rx_state == RX_IDLE);
+
+    switch (mb->ser.tx_state)
+    {
+    case TX_START:
+        (void)mb->port->serial_put_byte(mb->port_ctx, ASCII_START);
+        mb->ser.tx_state = TX_DATA;
+        mb->ser.nibble = NIBBLE_HIGH;
+        break;
+
+    case TX_DATA:
+        if (mb->ser.tx_count > 0)
+        {
+            if (mb->ser.nibble == NIBBLE_HIGH)
+            {
+                (void)mb->port->serial_put_byte(mb->port_ctx,
+                                                bin_to_char((uint8_t)(*mb->ser.tx_cur >> 4)));
+                mb->ser.nibble = NIBBLE_LOW;
+            }
+            else
+            {
+                (void)mb->port->serial_put_byte(mb->port_ctx, bin_to_char(*mb->ser.tx_cur));
+                mb->ser.tx_cur++;
+                mb->ser.tx_count--;
+                mb->ser.nibble = NIBBLE_HIGH;
             }
         }
         else
         {
-            xMBPortSerialPutByte( MB_ASCII_DEFAULT_CR );
-            eSndState = STATE_TX_END;
+            (void)mb->port->serial_put_byte(mb->port_ctx, ASCII_CR);
+            mb->ser.tx_state = TX_END;
         }
         break;
 
-        /* Finish the frame by sending a LF character. */
-    case STATE_TX_END:
-        xMBPortSerialPutByte( ( CHAR )ucMBLFCharacter );
-        /* We need another state to make sure that the CR character has
-         * been sent. */
-        eSndState = STATE_TX_NOTIFY;
+    case TX_END:
+        (void)mb->port->serial_put_byte(mb->port_ctx, ASCII_LF);
+        mb->ser.tx_state = TX_NOTIFY;
         break;
 
-        /* Notify the task which called eMBASCIISend that the frame has
-         * been sent. */
-    case STATE_TX_NOTIFY:
-        eSndState = STATE_TX_IDLE;
-        xNeedPoll = xMBPortEventPost( EV_FRAME_SENT );
-
-        /* Disable transmitter. This prevents another transmit buffer
-         * empty interrupt. */
-        vMBPortSerialEnable( TRUE, FALSE );
-        eSndState = STATE_TX_IDLE;
+    case TX_NOTIFY:
+        mb->ser.tx_state = TX_IDLE;
+        need_poll = mb_port_post_event(mb, MB_EV_FRAME_SENT);
+        mb->port->serial_enable(mb->port_ctx, true, false);
         break;
 
-        /* We should not get a transmitter event if the transmitter is in
-         * idle state.  */
-    case STATE_TX_IDLE:
-        /* enable receiver/disable transmitter. */
-        vMBPortSerialEnable( TRUE, FALSE );
-        break;
-    }
-
-    return xNeedPoll;
-}
-
-BOOL
-xMBASCIITimerT1SExpired( void )
-{
-    switch ( eRcvState )
-    {
-        /* If we have a timeout we go back to the idle state and wait for
-         * the next frame.
-         */
-    case STATE_RX_RCV:
-    case STATE_RX_WAIT_EOF:
-        eRcvState = STATE_RX_IDLE;
-        break;
-
+    case TX_IDLE:
     default:
-        assert( ( eRcvState == STATE_RX_RCV ) || ( eRcvState == STATE_RX_WAIT_EOF ) );
+        mb->port->serial_enable(mb->port_ctx, true, false);
         break;
     }
-    vMBPortTimersDisable(  );
-
-    /* no context switch required. */
-    return FALSE;
+    return need_poll;
 }
 
-
-static          UCHAR
-prvucMBCHAR2BIN( UCHAR ucCharacter )
+static bool ascii_on_timer(mb_t *mb)
 {
-    if( ( ucCharacter >= '0' ) && ( ucCharacter <= '9' ) )
-    {
-        return ( UCHAR )( ucCharacter - '0' );
-    }
-    else if( ( ucCharacter >= 'A' ) && ( ucCharacter <= 'F' ) )
-    {
-        return ( UCHAR )( ucCharacter - 'A' + 0x0A );
-    }
-    else
-    {
-        return 0xFF;
-    }
+    /* Character timeout: drop the partial frame. Ignore late expiries. */
+    mb->ser.rx_state = RX_IDLE;
+    mb->port->timer_disable(mb->port_ctx);
+    return false;
 }
 
-static          UCHAR
-prvucMBBIN2CHAR( UCHAR ucByte )
-{
-    if( ucByte <= 0x09 )
-    {
-        return ( UCHAR )( '0' + ucByte );
-    }
-    else if( ( ucByte >= 0x0A ) && ( ucByte <= 0x0F ) )
-    {
-        return ( UCHAR )( ucByte - 0x0A + 'A' );
-    }
-    else
-    {
-        /* Programming error. */
-        assert( 0 );
-    }
-    return '0';
-}
-
-
-static          UCHAR
-prvucMBLRC( UCHAR * pucFrame, USHORT usLen )
-{
-    UCHAR           ucLRC = 0;  /* LRC char initialized */
-
-    while( usLen-- )
-    {
-        ucLRC += *pucFrame++;   /* Add buffer byte without carry */
-    }
-
-    /* Return twos complement */
-    ucLRC = ( UCHAR ) ( -( ( CHAR ) ucLRC ) );
-    return ucLRC;
-}
+const mb_transport_t mb_ascii_transport = {
+    .init = ascii_init,
+    .start = ascii_start,
+    .stop = ascii_stop,
+    .close = ascii_close,
+    .receive = ascii_receive,
+    .send = ascii_send,
+    .on_rx = ascii_on_rx,
+    .on_tx_empty = ascii_on_tx_empty,
+    .on_timer = ascii_on_timer,
+};
 
 #endif

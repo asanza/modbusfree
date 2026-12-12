@@ -286,6 +286,20 @@ byte at a time.
   FreeModbus 1.6 to pin down its wire behaviour. Tests marked "Behaviour
   change" cover the 1.x bugs fixed here.
 
+## Security
+
+Modbus has no authentication, so anyone who can reach the bus or the TCP port
+can read and write whatever your callbacks expose. The stack makes sure a
+malformed request cannot do more than a well-formed one; protecting the
+network and deciding what may be written is up to the product.
+
+[SECURITY-REQUIREMENTS.md](SECURITY-REQUIREMENTS.md) has the threat model,
+the requirements the stack meets and the tests that check them, and the
+things a product that uses the stack must do (read the IA-xx items before
+writing a port or callbacks). [`fuzz/`](fuzz) has a libFuzzer target that
+runs on every pull request. To report a vulnerability, see
+[SECURITY.md](SECURITY.md).
+
 ## Releasing
 
 1. Set the version in `project()` in `CMakeLists.txt` and in the

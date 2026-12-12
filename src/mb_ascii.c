@@ -35,18 +35,19 @@
  *
  */
 
+#include "mb_crc.h"
 #include "mb_internal.h"
 
 #if MB_ASCII_ENABLED
 
+#define SER (mb->io.ser)
+
 #define ASCII_START ':'
 #define ASCII_CR '\r'
 #define ASCII_LF '\n'
-#define ASCII_SIZE_MIN 3 /* address + function code + LRC */
-#define ASCII_SIZE_MAX (1 + MB_PDU_SIZE_MAX + 1)
+#define ASCII_SIZE_MAX (1 + MB_PDU_SIZE_MAX + 1) /* address + PDU + LRC */
 #define ASCII_ADDR_OFF 0
 #define ASCII_PDU_OFF 1
-#define ASCII_SIZE_LRC 1
 
 #if ASCII_SIZE_MAX + 1 > MB_SER_BUF_SIZE
 #error "serial buffer too small for ASCII"
@@ -99,16 +100,6 @@ static uint8_t bin_to_char(uint8_t nibble)
     return (uint8_t)hex[nibble & 0x0F];
 }
 
-static uint8_t lrc(const uint8_t *data, uint16_t len)
-{
-    uint8_t sum = 0;
-    while (len-- > 0)
-    {
-        sum = (uint8_t)(sum + *data++);
-    }
-    return (uint8_t)(-sum);
-}
-
 static mb_err_t ascii_init(mb_t *mb, const mb_config_t *config)
 {
     mb_err_t status = MB_OK;
@@ -127,8 +118,9 @@ static mb_err_t ascii_init(mb_t *mb, const mb_config_t *config)
 static void ascii_start(mb_t *mb)
 {
     mb_enter_critical(mb);
-    mb->ser.rx_state = RX_IDLE;
-    mb->ser.tx_state = TX_IDLE;
+    SER.rx_state = RX_IDLE;
+    SER.tx_state = TX_IDLE;
+    mb_ser_reset(mb);
     mb->port->serial_enable(mb->port_ctx, true, false);
     mb_exit_critical(mb);
     (void)mb_port_post_event(mb, MB_EV_READY);
@@ -154,61 +146,41 @@ static void ascii_close(mb_t *mb)
     }
 }
 
-static mb_err_t ascii_receive(mb_t *mb, uint8_t *address, uint8_t **pdu, uint16_t *len)
-{
-    mb_err_t status = MB_OK;
-
-    mb_enter_critical(mb);
-    uint16_t pos = mb->ser.rx_pos;
-    if (pos >= ASCII_SIZE_MIN && pos <= ASCII_SIZE_MAX && lrc(mb->ser.buf, pos) == 0)
-    {
-        *address = mb->ser.buf[ASCII_ADDR_OFF];
-        *len = (uint16_t)(pos - ASCII_PDU_OFF - ASCII_SIZE_LRC);
-        *pdu = &mb->ser.buf[ASCII_PDU_OFF];
-    }
-    else
-    {
-        status = MB_EIO;
-    }
-    mb_exit_critical(mb);
-    return status;
-}
-
 /* Produces the next character of the frame being sent. Returns false when
  * all characters, including the final LF, have been produced. */
 static bool ascii_next_char(mb_t *mb, uint8_t *c)
 {
-    switch (mb->ser.tx_state)
+    switch (SER.tx_state)
     {
     case TX_START:
         *c = ASCII_START;
-        mb->ser.tx_state = TX_DATA;
-        mb->ser.nibble = NIBBLE_HIGH;
+        SER.tx_state = TX_DATA;
+        SER.nibble = NIBBLE_HIGH;
         return true;
 
     case TX_DATA:
-        if (mb->ser.tx_count == 0)
+        if (SER.tx_count == 0)
         {
             *c = ASCII_CR;
-            mb->ser.tx_state = TX_END;
+            SER.tx_state = TX_END;
         }
-        else if (mb->ser.nibble == NIBBLE_HIGH)
+        else if (SER.nibble == NIBBLE_HIGH)
         {
-            *c = bin_to_char((uint8_t)(*mb->ser.tx_cur >> 4));
-            mb->ser.nibble = NIBBLE_LOW;
+            *c = bin_to_char((uint8_t)(*SER.tx_cur >> 4));
+            SER.nibble = NIBBLE_LOW;
         }
         else
         {
-            *c = bin_to_char(*mb->ser.tx_cur);
-            mb->ser.tx_cur++;
-            mb->ser.tx_count--;
-            mb->ser.nibble = NIBBLE_HIGH;
+            *c = bin_to_char(*SER.tx_cur);
+            SER.tx_cur++;
+            SER.tx_count--;
+            SER.nibble = NIBBLE_HIGH;
         }
         return true;
 
     case TX_END:
         *c = ASCII_LF;
-        mb->ser.tx_state = TX_NOTIFY;
+        SER.tx_state = TX_NOTIFY;
         return true;
 
     default:
@@ -219,7 +191,7 @@ static bool ascii_next_char(mb_t *mb, uint8_t *c)
 /* The last character has left the UART: back to receiving. */
 static bool ascii_tx_finished(mb_t *mb)
 {
-    mb->ser.tx_state = TX_IDLE;
+    SER.tx_state = TX_IDLE;
     bool need_poll = mb_port_post_event(mb, MB_EV_FRAME_SENT);
     mb->port->serial_enable(mb->port_ctx, true, false);
     return need_poll;
@@ -230,7 +202,7 @@ static bool ascii_tx_finished(mb_t *mb)
 static bool ascii_send_chunk(mb_t *mb)
 {
     uint16_t n = 0;
-    while (n < MB_SER_TX_CHUNK && ascii_next_char(mb, &mb->ser.tx_chunk[n]))
+    while (n < MB_SER_TX_CHUNK && ascii_next_char(mb, &SER.tx_chunk[n]))
     {
         n++;
     }
@@ -238,101 +210,119 @@ static bool ascii_send_chunk(mb_t *mb)
     {
         return ascii_tx_finished(mb);
     }
-    if (!mb->port->serial_send(mb->port_ctx, mb->ser.tx_chunk, n))
+    if (!mb->port->serial_send(mb->port_ctx, SER.tx_chunk, n))
     {
         /* Drop the rest of the frame and go back to receiving. */
-        mb->ser.tx_state = TX_IDLE;
+        SER.tx_state = TX_IDLE;
         mb->port->serial_enable(mb->port_ctx, true, false);
     }
     return false;
 }
 
-static mb_err_t ascii_send(mb_t *mb, uint8_t address, uint8_t *pdu, uint16_t len)
+static mb_err_t ascii_send(mb_t *mb, uint8_t *pdu, uint16_t len)
 {
     mb_err_t status = MB_OK;
 
-    /* The PDU is in place in the receive buffer, after the address. */
+    /* The PDU is in place in the frame buffer, after the address. */
     (void)pdu;
-    MB_ASSERT(pdu == &mb->ser.buf[ASCII_PDU_OFF] && len <= MB_PDU_SIZE_MAX);
+    MB_ASSERT(pdu == &SER.buf[ASCII_PDU_OFF] && len <= MB_PDU_SIZE_MAX);
     mb_enter_critical(mb);
-    if (mb->ser.rx_state == RX_IDLE)
+    /* If the master has started a new frame we were too slow, and the
+     * response would collide with it or answer the wrong request. */
+    bool send = mb_ser_may_send(mb);
+    if (send)
     {
-        uint8_t *buf = mb->ser.buf;
+        uint8_t *buf = SER.buf;
         uint16_t count = (uint16_t)(len + 1);
-        buf[ASCII_ADDR_OFF] = address;
-        uint8_t sum = lrc(buf, count);
+        buf[ASCII_ADDR_OFF] = mb->address;
+        uint8_t sum = mb_lrc(buf, count);
         buf[count++] = sum;
 
-        mb->ser.tx_cur = buf;
-        mb->ser.tx_count = count;
-        mb->ser.tx_state = TX_START;
+        SER.tx_cur = buf;
+        SER.tx_count = count;
+        SER.tx_state = TX_START;
         mb->port->serial_enable(mb->port_ctx, false, true);
         if (mb->port->serial_send != NULL)
         {
             (void)ascii_send_chunk(mb);
-            if (mb->ser.tx_state == TX_IDLE)
+            if (SER.tx_state == TX_IDLE)
             {
                 status = MB_EIO; /* the port could not start the transfer */
             }
         }
     }
-    else
+    mb_exit_critical(mb);
+    if (!send)
     {
+        MB_COUNT_LOCKED(mb, dropped);
+        MB_COUNT_LOCKED(mb, no_responses);
+        mb_ser_release(mb);
         status = MB_EIO;
     }
-    mb_exit_critical(mb);
     return status;
 }
 
 static void ascii_begin_frame(mb_t *mb)
 {
-    mb->ser.rx_pos = 0;
-    mb->ser.nibble = NIBBLE_HIGH;
-    mb->ser.rx_state = RX_RCV;
+    mb_ser_frame_start(mb);
+    SER.nibble = NIBBLE_HIGH;
+    SER.rx_state = RX_RCV;
+}
+
+/* The frame being received is malformed: drop it. */
+static bool ascii_abort_frame(mb_t *mb)
+{
+    MB_COUNT(mb, bus_errors);
+    SER.rx_state = RX_IDLE;
+    return mb_ser_frame_end(mb, false);
 }
 
 static bool ascii_rx_byte(mb_t *mb, uint8_t byte)
 {
     bool need_poll = false;
 
-    switch (mb->ser.rx_state)
+    switch (SER.rx_state)
     {
     case RX_RCV:
         if (byte == ASCII_START)
         {
             /* A new frame starts: drop the current one. */
+            need_poll = ascii_abort_frame(mb);
             ascii_begin_frame(mb);
         }
         else if (byte == ASCII_CR)
         {
-            mb->ser.rx_state = RX_WAIT_EOF;
+            if (SER.nibble == NIBBLE_HIGH)
+            {
+                SER.rx_state = RX_WAIT_EOF;
+            }
+            else
+            {
+                need_poll = ascii_abort_frame(mb); /* odd number of digits */
+            }
         }
         else
         {
             uint8_t value = char_to_bin(byte);
-            uint16_t pos = mb->ser.rx_pos;
             if (value == INVALID_CHAR)
             {
                 /* Drop the frame and wait for the next ':'. */
-                mb->ser.rx_state = RX_IDLE;
+                need_poll = ascii_abort_frame(mb);
             }
-            else if (mb->ser.nibble == NIBBLE_HIGH)
+            else if (SER.nibble == NIBBLE_HIGH)
             {
-                if (pos < MB_SER_BUF_SIZE)
-                {
-                    mb->ser.buf[pos] = (uint8_t)(value << 4);
-                    mb->ser.nibble = NIBBLE_LOW;
-                }
-                else
-                {
-                    mb->ser.rx_state = RX_IDLE; /* too long */
-                }
+                SER.rx_high = (uint8_t)(value << 4);
+                SER.nibble = NIBBLE_LOW;
             }
             else
             {
-                mb->ser.buf[pos] = (uint8_t)(mb->ser.buf[pos] | value);
-                mb->ser.rx_pos = (uint16_t)(pos + 1);
-                mb->ser.nibble = NIBBLE_HIGH;
+                SER.nibble = NIBBLE_HIGH;
+                if (!mb_ser_frame_byte(mb, (uint8_t)(SER.rx_high | value), ASCII_SIZE_MAX))
+                {
+                    MB_COUNT(mb, overruns);
+                    SER.rx_state = RX_IDLE;
+                    need_poll = mb_ser_frame_end(mb, false);
+                }
             }
         }
         break;
@@ -340,16 +330,17 @@ static bool ascii_rx_byte(mb_t *mb, uint8_t byte)
     case RX_WAIT_EOF:
         if (byte == ASCII_LF)
         {
-            mb->ser.rx_state = RX_IDLE;
-            need_poll = mb_port_post_event(mb, MB_EV_FRAME_RECEIVED);
+            SER.rx_state = RX_IDLE;
+            need_poll = mb_ser_frame_end(mb, true);
         }
         else if (byte == ASCII_START)
         {
+            need_poll = ascii_abort_frame(mb);
             ascii_begin_frame(mb);
         }
         else
         {
-            mb->ser.rx_state = RX_IDLE;
+            need_poll = ascii_abort_frame(mb);
         }
         break;
 
@@ -370,7 +361,13 @@ static bool ascii_on_rx_bytes(mb_t *mb, const uint8_t *data, uint16_t len, bool 
 
     /* A frame ends with its LF; the port's end of frame changes nothing. */
     (void)end_of_frame;
-    MB_ASSERT(mb->ser.tx_state == TX_IDLE);
+    if (SER.tx_state != TX_IDLE)
+    {
+        /* The port delivered characters while we transmit, for example the
+         * echo of an RS-485 transceiver: not a frame, and not ours to keep. */
+        MB_COUNT(mb, port_errors);
+        return false;
+    }
 
     for (uint16_t i = 0; i < len; i++)
     {
@@ -380,7 +377,7 @@ static bool ascii_on_rx_bytes(mb_t *mb, const uint8_t *data, uint16_t len, bool 
         }
     }
     /* The character timeout runs while a frame is being received. */
-    if (mb->ser.rx_state == RX_IDLE)
+    if (SER.rx_state == RX_IDLE)
     {
         mb->port->timer_disable(mb->port_ctx);
     }
@@ -395,14 +392,12 @@ static bool ascii_on_tx_empty(mb_t *mb)
 {
     uint8_t c;
 
-    MB_ASSERT(mb->ser.rx_state == RX_IDLE);
-
     if (ascii_next_char(mb, &c))
     {
         (void)mb->port->serial_put_byte(mb->port_ctx, c);
         return false;
     }
-    if (mb->ser.tx_state == TX_NOTIFY)
+    if (SER.tx_state == TX_NOTIFY)
     {
         /* The LF has been handed to the UART. */
         return ascii_tx_finished(mb);
@@ -414,7 +409,7 @@ static bool ascii_on_tx_empty(mb_t *mb)
 
 static bool ascii_on_tx_done(mb_t *mb)
 {
-    if (mb->ser.tx_state == TX_IDLE)
+    if (SER.tx_state == TX_IDLE)
     {
         return false;
     }
@@ -424,9 +419,13 @@ static bool ascii_on_tx_done(mb_t *mb)
 static bool ascii_on_timer(mb_t *mb)
 {
     /* Character timeout: drop the partial frame. Ignore late expiries. */
-    mb->ser.rx_state = RX_IDLE;
+    bool need_poll = false;
+    if (SER.rx_state != RX_IDLE)
+    {
+        need_poll = ascii_abort_frame(mb);
+    }
     mb->port->timer_disable(mb->port_ctx);
-    return false;
+    return need_poll;
 }
 
 const mb_transport_t mb_ascii_transport = {
@@ -434,8 +433,9 @@ const mb_transport_t mb_ascii_transport = {
     .start = ascii_start,
     .stop = ascii_stop,
     .close = ascii_close,
-    .receive = ascii_receive,
+    .receive = mb_ser_receive,
     .send = ascii_send,
+    .release = mb_ser_release,
     .on_rx_bytes = ascii_on_rx_bytes,
     .on_tx_empty = ascii_on_tx_empty,
     .on_tx_done = ascii_on_tx_done,

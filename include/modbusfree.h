@@ -98,6 +98,9 @@
 #if MB_FUNC_HANDLERS_MAX < 1 || MB_FUNC_HANDLERS_MAX > 127
 #error "modbusfree: MB_FUNC_HANDLERS_MAX must be 1..127"
 #endif
+#ifndef MB_STATS_ENABLED
+#error "modbusfree: MB_STATS_ENABLED missing from modbusfree_config.h (see the example)"
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -167,6 +170,19 @@ typedef enum
     MB_EX_GATEWAY_TGT_FAILED = 0x0B
 } mb_exception_t;
 
+/** Error codes. */
+typedef enum
+{
+    MB_OK = 0,    /**< No error. */
+    MB_ENOREG,    /**< Illegal register address. */
+    MB_EINVAL,    /**< Illegal argument. */
+    MB_EPORTERR,  /**< Porting layer error. */
+    MB_ENORES,    /**< Insufficient resources. */
+    MB_EIO,       /**< I/O error (e.g. a corrupt frame was received). */
+    MB_EILLSTATE, /**< Instance in wrong state for this call. */
+    MB_ETIMEDOUT  /**< Timeout. */
+} mb_err_t;
+
 /* ============================== port interface ============================== */
 
 /*
@@ -194,8 +210,7 @@ typedef enum
 typedef enum
 {
     MB_EV_READY,          /**< Startup finished. */
-    MB_EV_FRAME_RECEIVED, /**< A frame has been received. */
-    MB_EV_EXECUTE,        /**< Execute the received request. */
+    MB_EV_FRAME_RECEIVED, /**< A frame has arrived: check, execute, answer. */
     MB_EV_FRAME_SENT      /**< The response has been sent. */
 } mb_event_t;
 
@@ -221,7 +236,11 @@ typedef struct mb_port_ops
     /** Enables/disables the receiver and the transmitter. While the receiver
      * is enabled, call mb_port_on_rx() for every received character. While
      * the transmitter is enabled, call mb_port_on_tx_empty() whenever it can
-     * accept a character (including right after it has been enabled). */
+     * accept a character (including right after it has been enabled).
+     * The receiver stays enabled while a request waits for its response;
+     * keep delivering characters then. The stack does not store them (the
+     * request in the buffer must not change), but they tell it that the
+     * master has moved on, so the response is dropped. */
     void (*serial_enable)(void *ctx, bool rx_enable, bool tx_enable);
 
     /** Reads the received character. Called from mb_port_on_rx(). Optional:
@@ -264,9 +283,10 @@ typedef struct mb_port_ops
 #if MB_TCP_ENABLED
     /* ------------------------------- TCP -------------------------------- */
 
-    /** Starts listening on `tcp_port`. Return false on failure. When a
-     * complete request ADU (MBAP header + PDU) has been received, call
-     * mb_port_post_event(mb, MB_EV_FRAME_RECEIVED). */
+    /** Starts listening on `tcp_port`. Return false on failure. Pass what
+     * the client sends to mb_port_on_tcp_data(), and report new and closed
+     * connections with mb_port_on_tcp_reset(). An instance serves one
+     * connection at a time; for several clients, use one instance each. */
     bool (*tcp_init)(void *ctx, uint16_t tcp_port);
 
     /** Optional. Closes all sockets (mb_close). */
@@ -275,12 +295,9 @@ typedef struct mb_port_ops
     /** Optional. Closes client connections (mb_disable). */
     void (*tcp_disable)(void *ctx);
 
-    /** Returns the last received ADU. The buffer must hold at least 260
-     * bytes because the response is built in place. */
-    bool (*tcp_get_request)(void *ctx, uint8_t **adu, uint16_t *len);
-
-    /** Sends a response ADU. */
-    bool (*tcp_send_response)(void *ctx, const uint8_t *adu, uint16_t len);
+    /** Sends a response ADU (MBAP header and PDU) to the client. The data
+     * is only valid during the call. Return false if it was not sent. */
+    bool (*tcp_send)(void *ctx, const uint8_t *adu, uint16_t len);
 #endif
 
     /* ------------------------------ events ------------------------------ */
@@ -330,7 +347,30 @@ bool mb_port_on_tx_done(mb_t *mb);
 bool mb_port_on_timer(mb_t *mb);
 #endif
 
-/** Posts an event, e.g. MB_EV_FRAME_RECEIVED from a TCP port. */
+#if MB_TCP_ENABLED
+/**
+ * Data received from the TCP client. The stack frames the requests itself:
+ * it checks each MBAP header before it takes the rest of the ADU, and keeps
+ * the ADU in its own buffer. Call it from one task or callback at a time.
+ *
+ * @param taken set to the number of bytes the stack took. It takes nothing
+ *              while a request waits for its response, and stops after each
+ *              complete request. Keep the rest and offer it again once
+ *              mb_poll() has answered (for example after the next mb_poll()).
+ * @return MB_OK; MB_EIO if the data is not Modbus TCP (wrong protocol
+ *         identifier or length), and the port must then close the
+ *         connection; MB_EILLSTATE if the instance is not enabled; MB_EINVAL
+ *         for bad arguments.
+ */
+mb_err_t mb_port_on_tcp_data(mb_t *mb, const uint8_t *data, uint16_t len, uint16_t *taken);
+
+/** A client connected, or the connection was closed. Drops a partial
+ * request, and the response to a request that is still being processed. */
+void mb_port_on_tcp_reset(mb_t *mb);
+#endif
+
+/** Posts an event to mb_poll(). The transports do this themselves; a port
+ * rarely needs it. */
 bool mb_port_post_event(mb_t *mb, mb_event_t event);
 
 /* ================================ stack API ================================= */
@@ -338,19 +378,6 @@ bool mb_port_post_event(mb_t *mb, mb_event_t event);
 #define MB_VERSION_MAJOR 2
 #define MB_VERSION_MINOR 0
 #define MB_VERSION_PATCH 0
-
-/** Error codes. */
-typedef enum
-{
-    MB_OK = 0,    /**< No error. */
-    MB_ENOREG,    /**< Illegal register address. */
-    MB_EINVAL,    /**< Illegal argument. */
-    MB_EPORTERR,  /**< Porting layer error. */
-    MB_ENORES,    /**< Insufficient resources. */
-    MB_EIO,       /**< I/O error (e.g. a corrupt frame was received). */
-    MB_EILLSTATE, /**< Instance in wrong state for this call. */
-    MB_ETIMEDOUT  /**< Timeout. */
-} mb_err_t;
 
 /** Transmission mode. */
 typedef enum
@@ -367,43 +394,122 @@ typedef enum
     MB_REG_WRITE /**< Update the application from the buffer. */
 } mb_reg_mode_t;
 
+/** Tables of the Modbus data model. */
+typedef enum
+{
+    MB_TABLE_NONE,     /**< No data access (custom handlers). */
+    MB_TABLE_COILS,    /**< FC01, FC05, FC15 */
+    MB_TABLE_DISCRETE, /**< FC02 */
+    MB_TABLE_INPUT,    /**< FC04 */
+    MB_TABLE_HOLDING,  /**< FC03, FC06, FC16, FC23 */
+    MB_TABLE_FILE      /**< FC20, FC21 */
+} mb_table_t;
+
+/**
+ * A request being executed. Handlers get the first three fields; the data
+ * callbacks and authorize() also get the access to the data model that the
+ * request needs.
+ */
+typedef struct mb_request
+{
+    uint8_t function_code;
+    /** Address the request was sent to: the slave address, 0 for a serial
+     * broadcast, or the TCP unit identifier. */
+    uint8_t unit;
+    /** Serial address 0: executed (writes only) but never answered. */
+    bool broadcast;
+
+    mb_table_t table;   /**< Table accessed; MB_TABLE_NONE in handlers. */
+    mb_reg_mode_t mode; /**< MB_REG_READ or MB_REG_WRITE. */
+    /** First item, 1-based: protocol address 0 is passed as 1. For files,
+     * the first record number as received (0..9999). */
+    uint16_t address;
+    /** Number of coils, inputs, registers or 16-bit records (at least 1). */
+    uint16_t count;
+    /** File number (1..65535), MB_TABLE_FILE only. */
+    uint16_t file;
+} mb_request_t;
+
 /**
  * Function code handler.
  *
  * @param mb  the instance that received the request.
+ * @param req function code, unit and broadcast flag. A broadcast is never
+ *            answered, so a handler that only reads should not run for one.
  * @param pdu request PDU (function code first). The response is written in
  *            place; up to MB_PDU_SIZE_MAX bytes are available.
  * @param len in: request length, out: response length.
  * @return MB_EX_NONE or the exception to send.
  */
-typedef mb_exception_t (*mb_handler_t)(mb_t *mb, uint8_t *pdu, uint16_t *len);
+typedef mb_exception_t (*mb_handler_t)(mb_t *mb, const mb_request_t *req, uint8_t *pdu,
+                                       uint16_t *len);
 
 /**
- * Application callbacks for the data model. Any callback may be NULL, in
- * which case the corresponding function codes answer with
- * MB_EX_ILLEGAL_FUNCTION.
- *
- * Addresses are 1-based: protocol address 0 is passed as 1. Registers are
- * big endian in `buf` (high byte first). Coils and discrete inputs are packed
- * eight per byte, the first one in the least significant bit; unused bits in
- * the last byte of a read must be zero.
+ * Access to one table of the data model: `req` gives the direction, the
+ * first address and the count, and `buf` holds the data. Registers and file
+ * records are big endian (high byte first). Coils and discrete inputs are
+ * packed eight per byte, the first one in the least significant bit. On a
+ * read, fill exactly 2 * count bytes for registers and records, or
+ * (count + 7) / 8 bytes for bits with the unused bits zero.
  *
  * Return MB_OK, MB_ENOREG (sent as illegal data address), MB_ETIMEDOUT (sent
  * as slave busy) or any other error (sent as slave device failure).
  */
+typedef mb_err_t (*mb_data_cb_t)(void *user, const mb_request_t *req, uint8_t *buf);
+
+/**
+ * Application callbacks. A NULL data callback makes the function codes of
+ * its table answer MB_EX_ILLEGAL_FUNCTION.
+ */
 typedef struct mb_callbacks
 {
-    mb_err_t (*input)(void *user, uint8_t *buf, uint16_t address, uint16_t count);
-    mb_err_t (*holding)(void *user, uint8_t *buf, uint16_t address, uint16_t count,
-                        mb_reg_mode_t mode);
-    mb_err_t (*coils)(void *user, uint8_t *buf, uint16_t address, uint16_t count,
-                      mb_reg_mode_t mode);
-    mb_err_t (*discrete)(void *user, uint8_t *buf, uint16_t address, uint16_t count);
-    /** File records (FC20/FC21). `file` and `record` are passed as received
-     * (not 1-based); `count` is the number of 16-bit records. */
-    mb_err_t (*file)(void *user, uint8_t *buf, uint16_t file, uint16_t record, uint16_t count,
-                     mb_reg_mode_t mode);
+    /** Optional. Asked for every access the built-in functions make, before
+     * any data is read or written: a request that needs several accesses
+     * (FC23, several file records) is checked completely first. Return MB_OK
+     * to allow it. Other values map to exceptions as for the data callbacks.
+     * Use it for write protection, and `req->broadcast` to refuse writes by
+     * broadcast. Custom handlers are not covered. */
+    mb_err_t (*authorize)(void *user, const mb_request_t *req);
+
+    mb_data_cb_t coils;    /**< FC01, FC05, FC15 */
+    mb_data_cb_t discrete; /**< FC02 (reads only) */
+    mb_data_cb_t input;    /**< FC04 (reads only) */
+    mb_data_cb_t holding;  /**< FC03, FC06, FC16, FC23 */
+    mb_data_cb_t file;     /**< FC20, FC21 */
 } mb_callbacks_t;
+
+/**
+ * Counters of what an instance has seen, read with mb_get_stats(). Where the
+ * Modbus diagnostics function (FC08) defines a counter, they follow it. They
+ * wrap around.
+ */
+typedef struct mb_stats
+{
+    /** Frames with a good checksum, for any slave; TCP: ADUs (FC08 0x0B). */
+    uint32_t bus_messages;
+    /** Frames with a bad checksum or format; TCP: bad MBAP headers (0x0C). */
+    uint32_t bus_errors;
+    /** Exception responses sent (0x0D). */
+    uint32_t exceptions;
+    /** Requests for this server, broadcasts included (0x0E). */
+    uint32_t server_messages;
+    /** Requests for this server that got no response (0x0F). */
+    uint32_t no_responses;
+    /** Slave busy exceptions sent (0x11). */
+    uint32_t busy;
+    /** Frames too long for the buffer (0x12). */
+    uint32_t overruns;
+    /** Requests dropped before execution because the master moved on. */
+    uint32_t cancelled;
+    /** Responses not sent because the master moved on or the TCP
+     * connection was reset. */
+    uint32_t dropped;
+    /** Accesses refused by authorize(). */
+    uint32_t denied;
+    /** Port contract violations that were ignored, such as characters
+     * received while transmitting. */
+    uint32_t port_errors;
+} mb_stats_t;
 
 /** Instance configuration, used by mb_init(). Fields not needed by the mode
  * can be left zero. The port ops and callbacks must outlive the instance. */
@@ -424,6 +530,10 @@ typedef struct mb_config
 
     /* TCP */
     uint16_t tcp_port; /**< 0 means MB_TCP_PORT_DEFAULT. */
+    /** 0 answers every unit identifier; otherwise requests for other units
+     * are ignored (a gateway must not answer for devices it does not
+     * reach). */
+    uint8_t tcp_unit_id;
 } mb_config_t;
 
 /** Size of the serial frame buffer: address + PDU + CRC. */
@@ -433,6 +543,9 @@ typedef struct mb_config
  * frame into a buffer of this size as it goes. RTU sends from the frame
  * buffer in one block. */
 #define MB_SER_TX_CHUNK 32
+
+/** Size of a Modbus TCP ADU: MBAP header + PDU. */
+#define MB_TCP_ADU_SIZE_MAX 260
 
 /**
  * Instance storage. Allocate it statically or on the stack and pass it to
@@ -448,17 +561,12 @@ struct mb_instance
 
     uint8_t state;
     uint8_t mode;
-    uint8_t address;
+    uint8_t address; /* serial: slave address; TCP: unit id to answer, 0 for all */
     uint16_t tx_delay_ms;
 
     /* built-in event slot */
     volatile bool ev_pending;
     volatile uint8_t ev;
-
-    /* request being processed */
-    uint8_t *frame;
-    uint16_t frame_len;
-    uint8_t rcv_address;
 
     struct
     {
@@ -471,21 +579,48 @@ struct mb_instance
     uint16_t slave_id_len;
 #endif
 
-#if MB_RTU_ENABLED || MB_ASCII_ENABLED
-    struct
+#if MB_STATS_ENABLED
+    mb_stats_t stats;
+#endif
+
+    /* The frame buffer of the instance's transport. Who may touch it is
+     * decided by `hold` (see mb_internal.h). */
+    union
     {
-        volatile uint8_t rx_state;
-        volatile uint8_t tx_state;
-        volatile uint8_t nibble;
-        volatile uint16_t rx_pos;
-        volatile uint16_t tx_count;
-        uint8_t *volatile tx_cur;
-        uint8_t buf[MB_SER_BUF_SIZE];
+#if MB_RTU_ENABLED || MB_ASCII_ENABLED
+        struct
+        {
+            volatile uint8_t rx_state;
+            volatile uint8_t tx_state;
+            volatile uint8_t nibble;
+            volatile uint8_t hold;
+            volatile uint16_t rx_pos;
+            volatile uint16_t tx_count;
+            uint8_t *volatile tx_cur;
+            /* a frame followed, not stored, while a request executes */
+            volatile bool interrupted;
+            volatile uint8_t shadow;
+            volatile uint8_t shadow_addr;
+            volatile uint8_t shadow_fc;
+            volatile uint16_t shadow_len;
+            volatile uint16_t shadow_sum;
+            volatile uint8_t rx_high; /* ASCII: high nibble of the byte */
+            uint8_t buf[MB_SER_BUF_SIZE];
 #if MB_ASCII_ENABLED
-        uint8_t tx_chunk[MB_SER_TX_CHUNK]; /* buffered ASCII transmission */
+            uint8_t tx_chunk[MB_SER_TX_CHUNK]; /* buffered ASCII transmission */
 #endif
-    } ser;
+        } ser;
 #endif
+#if MB_TCP_ENABLED
+        struct
+        {
+            volatile uint8_t hold;
+            volatile bool interrupted;
+            volatile uint16_t pos;
+            uint8_t buf[MB_TCP_ADU_SIZE_MAX];
+        } tcp;
+#endif
+    } io;
 };
 
 /* ------------------------------ life cycle ----------------------------- */
@@ -548,60 +683,79 @@ mb_err_t mb_set_slave_id(mb_t *mb, uint8_t slave_id, bool is_running, const uint
 /** The `user` pointer of the configuration, for custom handlers. */
 void *mb_get_user(const mb_t *mb);
 
+/* -------------------------------- counters ------------------------------ */
+
+/** Copies the counters of the instance (all zero when MB_STATS_ENABLED is
+ * 0). Safe to call while the stack runs. */
+void mb_get_stats(mb_t *mb, mb_stats_t *stats);
+
+/** Sets all counters to zero. */
+void mb_clear_stats(mb_t *mb);
+
 /* ============================ built-in handlers ============================= */
 
 /*
  * mb_init() installs the handlers enabled in the configuration. They are public so
  * that an application can re-install one after replacing it, or call it from
- * its own handler (for example to add access control).
+ * its own handler. For access control, use mb_callbacks_t.authorize.
  */
 
 #if MB_FUNC_OTHER_REP_SLAVEID_ENABLED
-mb_exception_t mb_func_report_slave_id(mb_t *mb, uint8_t *pdu, uint16_t *len);
+mb_exception_t mb_func_report_slave_id(mb_t *mb, const mb_request_t *req, uint8_t *pdu,
+                                       uint16_t *len);
 #endif
 
 #if MB_FUNC_READ_INPUT_ENABLED
-mb_exception_t mb_func_read_input_registers(mb_t *mb, uint8_t *pdu, uint16_t *len);
+mb_exception_t mb_func_read_input_registers(mb_t *mb, const mb_request_t *req, uint8_t *pdu,
+                                            uint16_t *len);
 #endif
 
 #if MB_FUNC_READ_HOLDING_ENABLED
-mb_exception_t mb_func_read_holding_registers(mb_t *mb, uint8_t *pdu, uint16_t *len);
+mb_exception_t mb_func_read_holding_registers(mb_t *mb, const mb_request_t *req, uint8_t *pdu,
+                                              uint16_t *len);
 #endif
 
 #if MB_FUNC_WRITE_HOLDING_ENABLED
-mb_exception_t mb_func_write_holding_register(mb_t *mb, uint8_t *pdu, uint16_t *len);
+mb_exception_t mb_func_write_holding_register(mb_t *mb, const mb_request_t *req, uint8_t *pdu,
+                                              uint16_t *len);
 #endif
 
 #if MB_FUNC_WRITE_MULTIPLE_HOLDING_ENABLED
-mb_exception_t mb_func_write_multiple_holding_registers(mb_t *mb, uint8_t *pdu, uint16_t *len);
+mb_exception_t mb_func_write_multiple_holding_registers(mb_t *mb, const mb_request_t *req,
+                                                        uint8_t *pdu, uint16_t *len);
 #endif
 
 #if MB_FUNC_READWRITE_HOLDING_ENABLED
-mb_exception_t mb_func_read_write_multiple_holding_registers(mb_t *mb, uint8_t *pdu, uint16_t *len);
+mb_exception_t mb_func_read_write_multiple_holding_registers(mb_t *mb, const mb_request_t *req,
+                                                             uint8_t *pdu, uint16_t *len);
 #endif
 
 #if MB_FUNC_READ_COILS_ENABLED
-mb_exception_t mb_func_read_coils(mb_t *mb, uint8_t *pdu, uint16_t *len);
+mb_exception_t mb_func_read_coils(mb_t *mb, const mb_request_t *req, uint8_t *pdu, uint16_t *len);
 #endif
 
 #if MB_FUNC_WRITE_COIL_ENABLED
-mb_exception_t mb_func_write_coil(mb_t *mb, uint8_t *pdu, uint16_t *len);
+mb_exception_t mb_func_write_coil(mb_t *mb, const mb_request_t *req, uint8_t *pdu, uint16_t *len);
 #endif
 
 #if MB_FUNC_WRITE_MULTIPLE_COILS_ENABLED
-mb_exception_t mb_func_write_multiple_coils(mb_t *mb, uint8_t *pdu, uint16_t *len);
+mb_exception_t mb_func_write_multiple_coils(mb_t *mb, const mb_request_t *req, uint8_t *pdu,
+                                            uint16_t *len);
 #endif
 
 #if MB_FUNC_READ_DISCRETE_INPUTS_ENABLED
-mb_exception_t mb_func_read_discrete_inputs(mb_t *mb, uint8_t *pdu, uint16_t *len);
+mb_exception_t mb_func_read_discrete_inputs(mb_t *mb, const mb_request_t *req, uint8_t *pdu,
+                                            uint16_t *len);
 #endif
 
 #if MB_FUNC_READ_FILE_ENABLED
-mb_exception_t mb_func_read_file_record(mb_t *mb, uint8_t *pdu, uint16_t *len);
+mb_exception_t mb_func_read_file_record(mb_t *mb, const mb_request_t *req, uint8_t *pdu,
+                                        uint16_t *len);
 #endif
 
 #if MB_FUNC_WRITE_FILE_ENABLED
-mb_exception_t mb_func_write_file_record(mb_t *mb, uint8_t *pdu, uint16_t *len);
+mb_exception_t mb_func_write_file_record(mb_t *mb, const mb_request_t *req, uint8_t *pdu,
+                                         uint16_t *len);
 #endif
 
 /* ================================ utilities ================================= */

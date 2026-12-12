@@ -21,7 +21,16 @@ by Christian Walter, and version 2.0 is a clean break from it:
   without CMake.
 - **C99, no dynamic allocation**, no compiler extensions. Clean with
   `-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion`.
-- **Tested.** More than 400 Unity test cases check the wire behaviour of every
+- **A request runs exactly as it was checked.** The frame buffer belongs to
+  either the receiver or `mb_poll()`, never both. A request the master
+  gives up on is dropped, and a request that arrives while another executes
+  is answered "slave busy" (exception 06).
+- **TCP framing in the stack.** The port passes the raw stream in; the stack
+  checks every MBAP header before it takes the rest, in its own buffer.
+- **Access control and counters.** An optional `authorize()` callback sees
+  every access before any data is touched, and `mb_get_stats()` counts what
+  happened on the bus, following the Modbus diagnostics counters.
+- **Tested.** More than 500 Unity test cases check the wire behaviour of every
   function code in all three transports, plus parsing, timing, error handling
   and fault injection. They run under AddressSanitizer and UndefinedBehaviorSanitizer.
 - Bugs from FreeModbus 1.x are fixed (see [Changelog.txt](Changelog.txt)).
@@ -62,11 +71,12 @@ cmake -S . -B build-arm -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi.cmak
       -DMODBUSFREE_CPU_FLAGS="-mcpu=cortex-m4 -mthumb"
 ```
 
-The library compiles to about 2.9 KB (TCP only), 3.7 KB (RTU only) or 5.1 KB
+The library compiles to about 4.1 KB (TCP only), 5.3 KB (RTU only) or 7.2 KB
 (all transports) of Cortex-M4 code at `-Os`. One instance (`sizeof(mb_t)`)
-takes 500 bytes with the default configuration (RTU and ASCII), mostly the
-256-byte serial frame buffer; 468 bytes without ASCII; 200 bytes in a TCP-only
-build.
+takes 548 bytes with the default configuration (RTU and ASCII), mostly the
+256-byte frame buffer; 516 bytes without ASCII; 500 bytes in a TCP-only build,
+where the port no longer needs a buffer of its own. The counters take 44 bytes
+and about 300 bytes of code; `MODBUSFREE_STATS=OFF` removes them.
 
 ## Configuration
 
@@ -83,6 +93,7 @@ library and the code using it always agree on the layout of `mb_t`.
 | `MODBUSFREE_ASCII_TIMEOUT_SEC` | 1 | ASCII character timeout (1..3 s) |
 | `MODBUSFREE_RTU_TX_COMPLETE_EMPTY` | `OFF` | Turn on if your UART interrupt means "transmission complete" rather than "transmit register empty" |
 | `MODBUSFREE_ASSERT` | `ON` | Internal consistency checks with `assert()` |
+| `MODBUSFREE_STATS` | `ON` | Per-instance counters for `mb_get_stats()` |
 | `MODBUSFREE_BUILD_TESTS` | top level, not cross-compiling | Unity tests (fetched on configure) |
 | `MODBUSFREE_WARNINGS_AS_ERRORS` | `OFF` | `-Werror` |
 | `MODBUSFREE_INSTALL` | top level | Install rules |
@@ -102,18 +113,17 @@ its config from the same file, so the two cannot drift apart.
 static uint16_t holding[100];
 
 /* Addresses start at 1: protocol address 0 is passed as 1. */
-static mb_err_t on_holding(void *user, uint8_t *buf, uint16_t address, uint16_t count,
-                           mb_reg_mode_t mode)
+static mb_err_t on_holding(void *user, const mb_request_t *req, uint8_t *buf)
 {
     uint16_t *regs = user;
-    if (address < 1 || address - 1 + count > 100)
+    if (req->address < 1 || req->address - 1 + req->count > 100)
     {
         return MB_ENOREG; /* sent as "illegal data address" */
     }
-    for (uint16_t i = 0; i < count; i++, buf += 2)
+    for (uint16_t i = 0; i < req->count; i++, buf += 2)
     {
-        uint16_t *r = &regs[address - 1 + i];
-        if (mode == MB_REG_READ)
+        uint16_t *r = &regs[req->address - 1 + i];
+        if (req->mode == MB_REG_READ)
         {
             buf[0] = (uint8_t)(*r >> 8);
             buf[1] = (uint8_t)*r;
@@ -126,7 +136,19 @@ static mb_err_t on_holding(void *user, uint8_t *buf, uint16_t address, uint16_t 
     return MB_OK;
 }
 
-static const mb_callbacks_t callbacks = {.holding = on_holding};
+/* Optional: writes only while the maintenance key is turned, never by
+ * broadcast. Asked before any data is read or written. */
+static mb_err_t authorize(void *user, const mb_request_t *req)
+{
+    (void)user;
+    if (req->mode == MB_REG_WRITE && (req->broadcast || !maintenance_key_on()))
+    {
+        return MB_ENOREG;
+    }
+    return MB_OK;
+}
+
+static const mb_callbacks_t callbacks = {.authorize = authorize, .holding = on_holding};
 static mb_t bus1;
 
 int main(void)
@@ -152,8 +174,11 @@ int main(void)
 }
 ```
 
-If a callback is not set (`NULL`), its function codes answer "illegal
-function". Callback errors map to exceptions:
+Every callback gets an `mb_request_t`: the function code, the unit it was
+sent to, whether it is a broadcast, the table, read or write, the first
+address, the count and, for file records, the file number. If a data callback
+is not set (`NULL`), its function codes answer "illegal function". Callback
+and `authorize()` errors map to exceptions:
 
 - `MB_ENOREG` → illegal data address;
 - `MB_ETIMEDOUT` → slave busy;
@@ -162,14 +187,26 @@ function". Callback errors map to exceptions:
 Registers are big endian in `buf`. Coils and discrete inputs are packed eight
 per byte, with the lowest address in the least significant bit.
 
+`authorize()` is asked for every access the built-in functions make, before
+any data is touched: a request that needs several accesses (FC23, several
+file records) is checked completely first, so a refused read never leaves a
+write behind. Broadcasts only run write functions; reads by broadcast are
+ignored.
+
 A second bus is a second `mb_t` with its own `port_ctx`, callbacks and slave
 address. Instances share nothing.
 
 Other API calls:
 
 - `mb_register_handler(mb, fc, handler)` adds or replaces a function code
-  handler on one instance, and `NULL` removes it. The built-in handlers
-  (`mb_func_*`) are public, so you can wrap them.
+  handler on one instance, and `NULL` removes it. Handlers get the request
+  (`mb_request_t`) and the PDU. The built-in handlers (`mb_func_*`) are
+  public, so you can wrap them. `authorize()` does not cover custom handlers.
+- `mb_get_stats(mb, &stats)` and `mb_clear_stats(mb)` read and reset the
+  counters: frames seen, checksum errors, exceptions sent, requests for this
+  server, requests without a response, busy replies, overruns, requests
+  cancelled because the master moved on, dropped responses, refused accesses,
+  and port contract violations.
 - `mb_set_slave_id(mb, id, running, data, len)` sets the Report Slave ID (FC17)
   answer.
 - `mb_disable()` and `mb_close()` stop the instance and release the port.
@@ -241,13 +278,43 @@ void DMA1_TX_Complete_IRQHandler(void)  /* wait for TC before releasing RS-485 *
 }
 ```
 
-**TCP:**
+**TCP:** the stack frames the stream itself, so a port only moves bytes.
 1. `tcp_init(ctx, port)` starts listening.
-2. When a complete request ADU has arrived, call
-   `mb_port_post_event(mb, MB_EV_FRAME_RECEIVED)`.
-3. `mb_poll()` then fetches the request with `tcp_get_request()` and builds
-   the response in place, so the buffer must hold 260 bytes.
-4. The stack passes the response to `tcp_send_response()`.
+2. Pass whatever the client sends to `mb_port_on_tcp_data()`. The stack
+   checks each MBAP header before it takes the rest of the ADU into its own
+   buffer. It takes nothing while a request waits for its response and stops
+   after each complete request, so keep what it did not take and offer it
+   again after `mb_poll()`. `MB_EIO` means the data is not Modbus TCP: close
+   the connection.
+3. Call `mb_port_on_tcp_reset(mb)` when a client connects or disconnects.
+4. `mb_poll()` executes the request and hands the response to `tcp_send()`.
+
+```c
+void on_receive(struct conn *c, const uint8_t *data, uint16_t len)
+{
+    uint16_t taken;
+    if (mb_port_on_tcp_data(&c->mb, data, len, &taken) == MB_EIO)
+    {
+        conn_close(c);
+        return;
+    }
+    conn_keep(c, data + taken, len - taken); /* offer again after mb_poll() */
+}
+```
+
+An instance serves one connection at a time. For several clients, give each
+connection its own instance; they can share the callbacks and the `user`
+pointer. Set `tcp_unit_id` in the configuration to answer only one unit
+identifier, for example in a gateway.
+
+**Requests that overlap (serial):** the receiver stays on while a request
+waits for `mb_poll()` and while it executes. A new frame that starts before
+`mb_poll()` has picked up the request cancels it: the master has given up on
+it. A frame that arrives while the request executes is not stored; the
+stack checks it as it goes by, and if it is a valid request for this slave
+it is answered with exception 06 (slave busy) once the line is free. Either
+way, the response to a request the master has stopped waiting for is
+dropped.
 
 **Events and critical sections:**
 - By default, each instance has a one-slot event store that a main loop polls.
@@ -265,7 +332,9 @@ void DMA1_TX_Complete_IRQHandler(void)  /* wait for TC before releasing RS-485 *
 | `eMBEnable`, `eMBDisable`, `eMBClose`, `eMBPoll` | `mb_enable`, `mb_disable`, `mb_close`, `mb_poll`, all taking `mb_t *` |
 | `eMBSetSlaveID` | `mb_set_slave_id` |
 | `eMBRegisterCB(fc, handler)` | `mb_register_handler(mb, fc, handler)`; handlers get `mb_t *` |
-| global `eMBRegInputCB`, `eMBRegHoldingCB`, `eMBRegCoilsCB`, `eMBRegDiscreteCB` | `mb_callbacks_t` members with a `user` pointer (addresses are still 1-based) |
+| global `eMBRegInputCB`, `eMBRegHoldingCB`, `eMBRegCoilsCB`, `eMBRegDiscreteCB` | `mb_callbacks_t` members `(user, const mb_request_t *req, buf)`; address, count and direction are in `req` (addresses are still 1-based) |
+| handlers `eMBException fn(UCHAR *frame, USHORT *len)` | `mb_exception_t fn(mb_t *mb, const mb_request_t *req, uint8_t *pdu, uint16_t *len)` |
+| `xMBTCPPortGetRequest`, `xMBTCPPortSendResponse`, framing in the port | `mb_port_on_tcp_data()`, `mb_port_on_tcp_reset()`, `tcp_send` op; the stack frames requests |
 | `xMBPortSerialInit`, `vMBPortSerialEnable`, `xMBPortSerialGetByte`, ... | `mb_port_ops_t` members |
 | `pxMBFrameCBByteReceived()`, `pxMBFrameCBTransmitterEmpty()`, `pxMBPortCBTimerExpired()` | `mb_port_on_rx(mb)`, `mb_port_on_tx_empty(mb)`, `mb_port_on_timer(mb)` |
 | `xMBPortEventPost`, `xMBPortEventGet` | built in, or `event_post` / `event_get` ops |
@@ -285,6 +354,20 @@ byte at a time.
 - **Pinned to FreeModbus:** the behavioural suite was first run against
   FreeModbus 1.6 to pin down its wire behaviour. Tests marked "Behaviour
   change" cover the 1.x bugs fixed here.
+
+## Security
+
+Modbus has no authentication, so anyone who can reach the bus or the TCP port
+can read and write whatever your callbacks expose. The stack makes sure a
+malformed request cannot do more than a well-formed one; protecting the
+network and deciding what may be written is up to the product.
+
+[SECURITY-REQUIREMENTS.md](SECURITY-REQUIREMENTS.md) has the threat model,
+the requirements the stack meets and the tests that check them, and the
+things a product that uses the stack must do (read the IA-xx items before
+writing a port or callbacks). [`fuzz/`](fuzz) has a libFuzzer target that
+runs on every pull request. To report a vulnerability, see
+[SECURITY.md](SECURITY.md).
 
 ## Releasing
 

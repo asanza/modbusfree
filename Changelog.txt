@@ -3,9 +3,9 @@ UNRELEASED modbusfree 2.0.0
   1.x. The stack supports multiple instances, uses a new mb_ snake case API,
   builds with CMake, and is covered by a Unity test suite. It is licensed
   under Apache-2.0; code derived from FreeModbus keeps its BSD-3-Clause
-  notice (see NOTICE). Valid requests are answered as in 1.x; the changes in
-  behaviour are the bug fixes listed below. See README.md for a migration
-  table.
+  notice (see NOTICE). Valid requests are answered as in 1.x, except where
+  1.x was wrong or incomplete; those changes are listed below. See README.md
+  for a migration table.
 
  Detailed notes:
   - FEATURES (ALL) : Multiple instances. All state lives in a caller
@@ -31,8 +31,26 @@ UNRELEASED modbusfree 2.0.0
   - FEATURES (ALL) : mb_port_ops_t only contains the functions of the
       enabled transports.
   - FEATURES (ALL) : C99, no dynamic allocation, clean with -Wconversion.
+  - FEATURES (ALL) : Callbacks and handlers get an mb_request_t (function
+      code, unit, broadcast flag, table, direction, address, count, file).
+      An optional authorize() callback is asked about every access before
+      any data is touched; FC23 and multi-record requests are authorized
+      completely first.
+  - FEATURES (ALL) : Per-instance counters, read with mb_get_stats(),
+      following the FC08 diagnostics counters (MODBUSFREE_STATS).
+  - FEATURES (ALL) : mb_poll() checks, executes and answers a request in
+      one step; MB_EV_EXECUTE is gone.
+  - FEATURES (SER) : A request that arrives while another executes is
+      answered with exception 06 (slave busy).
+  - FEATURES (TCP) : The stack frames the TCP stream itself, in its own
+      260-byte buffer: ports call mb_port_on_tcp_data() and
+      mb_port_on_tcp_reset() and provide tcp_send instead of
+      tcp_get_request and tcp_send_response. mb_config_t.tcp_unit_id makes
+      the server answer one unit identifier only.
+  - FEATURES (FUNC) : FC20 and FC21 accept several sub-requests; all are
+      checked, and authorized, before any record is read or written.
   - FEATURES (ALL) : CMake build with install/find_package support, an
-      arm-none-eabi toolchain file, CI, and 400+ Unity tests run under
+      arm-none-eabi toolchain file, CI, and 500+ Unity tests run under
       AddressSanitizer and UndefinedBehaviorSanitizer.
   - FEATURES (ALL) : Removed all demos and ports, and the diagnostics stub
       (mbfuncdiag.c).
@@ -58,6 +76,20 @@ UNRELEASED modbusfree 2.0.0
   - BUGS (TCP)   : A failed eMBTCPInit left the stack in a state where
       eMBEnable crashed; mb_enable now fails.
   - BUGS (UTILS) : xMBUtilSetBits/GetBits accessed one byte past the buffer.
+  - BUGS (SER)   : Characters received between the check of a request and
+      its execution were stored over it, so a mix of two frames could be
+      executed, including bytes that never passed the CRC/LRC or address
+      check. Now a new frame cancels a request that has not been picked up
+      yet, and a frame that arrives during execution is not stored (SR-07
+      in SECURITY-REQUIREMENTS.md).
+  - BUGS (SER)   : Characters delivered while transmitting (an RS-485 echo)
+      hit an assert; they are now dropped and counted.
+  - BUGS (FUNC)  : Read functions sent by broadcast called the read
+      callbacks; broadcasts now only run write functions.
+  - BUGS (FUNC)  : File number 0 and record numbers above 9999 reached the
+      file callback; they are answered "illegal data address".
+  - BUGS (ASCII) : A frame with an odd number of hex digits was accepted if
+      the LRC of the complete bytes matched.
 
 The entries below are the history of FreeModbus.
 

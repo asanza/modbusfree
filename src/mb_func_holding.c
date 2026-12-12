@@ -72,10 +72,33 @@
 #define RSP_BYTES_OFF (MB_PDU_DATA_OFF + 0)
 #define RSP_VALUES_OFF (MB_PDU_DATA_OFF + 1)
 
-#if MB_FUNC_WRITE_HOLDING_ENABLED
-mb_exception_t mb_func_write_holding_register(mb_t *mb, uint8_t *pdu, uint16_t *len)
+#if MB_FUNC_READ_HOLDING_ENABLED || MB_FUNC_WRITE_HOLDING_ENABLED ||                               \
+    MB_FUNC_WRITE_MULTIPLE_HOLDING_ENABLED || MB_FUNC_READWRITE_HOLDING_ENABLED
+static mb_request_t holding_access(const mb_request_t *req, mb_reg_mode_t mode, uint16_t address,
+                                   uint16_t count)
 {
-    if (mb->callbacks == NULL || mb->callbacks->holding == NULL)
+    mb_request_t access = *req;
+    access.table = MB_TABLE_HOLDING;
+    access.mode = mode;
+    access.address = (uint16_t)(address + 1);
+    access.count = count;
+    return access;
+}
+
+/* Authorizes and performs one access. */
+static mb_exception_t authorize_and_access(mb_t *mb, const mb_request_t *access, uint8_t *buf)
+{
+    mb_exception_t exception = mb_authorize(mb, access);
+    return exception != MB_EX_NONE ? exception : mb_access(mb, access, buf);
+}
+
+#endif
+
+#if MB_FUNC_WRITE_HOLDING_ENABLED
+mb_exception_t mb_func_write_holding_register(mb_t *mb, const mb_request_t *req, uint8_t *pdu,
+                                              uint16_t *len)
+{
+    if (mb_data_callback(mb, MB_TABLE_HOLDING) == NULL)
     {
         return MB_EX_ILLEGAL_FUNCTION;
     }
@@ -88,17 +111,17 @@ mb_exception_t mb_func_write_holding_register(mb_t *mb, uint8_t *pdu, uint16_t *
     {
         return MB_EX_ILLEGAL_DATA_ADDRESS;
     }
-    mb_err_t status = mb->callbacks->holding(mb->user, &pdu[WRITE_VALUE_OFF],
-                                             (uint16_t)(address + 1), 1, MB_REG_WRITE);
+    mb_request_t access = holding_access(req, MB_REG_WRITE, address, 1);
     /* The response echoes the request. */
-    return mb_error_to_exception(status);
+    return authorize_and_access(mb, &access, &pdu[WRITE_VALUE_OFF]);
 }
 #endif
 
 #if MB_FUNC_WRITE_MULTIPLE_HOLDING_ENABLED
-mb_exception_t mb_func_write_multiple_holding_registers(mb_t *mb, uint8_t *pdu, uint16_t *len)
+mb_exception_t mb_func_write_multiple_holding_registers(mb_t *mb, const mb_request_t *req,
+                                                        uint8_t *pdu, uint16_t *len)
 {
-    if (mb->callbacks == NULL || mb->callbacks->holding == NULL)
+    if (mb_data_callback(mb, MB_TABLE_HOLDING) == NULL)
     {
         return MB_EX_ILLEGAL_FUNCTION;
     }
@@ -119,11 +142,11 @@ mb_exception_t mb_func_write_multiple_holding_registers(mb_t *mb, uint8_t *pdu, 
     {
         return MB_EX_ILLEGAL_DATA_ADDRESS;
     }
-    mb_err_t status = mb->callbacks->holding(mb->user, &pdu[WRITE_MUL_VALUES_OFF],
-                                             (uint16_t)(address + 1), count, MB_REG_WRITE);
-    if (status != MB_OK)
+    mb_request_t access = holding_access(req, MB_REG_WRITE, address, count);
+    mb_exception_t exception = authorize_and_access(mb, &access, &pdu[WRITE_MUL_VALUES_OFF]);
+    if (exception != MB_EX_NONE)
     {
-        return mb_error_to_exception(status);
+        return exception;
     }
     /* The response is the function code, address and count of the request. */
     *len = WRITE_MUL_BYTES_OFF;
@@ -132,9 +155,11 @@ mb_exception_t mb_func_write_multiple_holding_registers(mb_t *mb, uint8_t *pdu, 
 #endif
 
 #if MB_FUNC_READ_HOLDING_ENABLED
-mb_exception_t mb_func_read_holding_registers(mb_t *mb, uint8_t *pdu, uint16_t *len)
+mb_exception_t mb_func_read_holding_registers(mb_t *mb, const mb_request_t *req, uint8_t *pdu,
+                                              uint16_t *len)
 {
-    if (mb->callbacks == NULL || mb->callbacks->holding == NULL)
+    /* A read by broadcast has no one to answer to. */
+    if (mb_data_callback(mb, MB_TABLE_HOLDING) == NULL || req->broadcast)
     {
         return MB_EX_ILLEGAL_FUNCTION;
     }
@@ -152,11 +177,11 @@ mb_exception_t mb_func_read_holding_registers(mb_t *mb, uint8_t *pdu, uint16_t *
     {
         return MB_EX_ILLEGAL_DATA_ADDRESS;
     }
-    mb_err_t status = mb->callbacks->holding(mb->user, &pdu[RSP_VALUES_OFF],
-                                             (uint16_t)(address + 1), count, MB_REG_READ);
-    if (status != MB_OK)
+    mb_request_t access = holding_access(req, MB_REG_READ, address, count);
+    mb_exception_t exception = authorize_and_access(mb, &access, &pdu[RSP_VALUES_OFF]);
+    if (exception != MB_EX_NONE)
     {
-        return mb_error_to_exception(status);
+        return exception;
     }
     pdu[RSP_BYTES_OFF] = (uint8_t)(count * 2);
     *len = (uint16_t)(RSP_VALUES_OFF + count * 2);
@@ -165,9 +190,10 @@ mb_exception_t mb_func_read_holding_registers(mb_t *mb, uint8_t *pdu, uint16_t *
 #endif
 
 #if MB_FUNC_READWRITE_HOLDING_ENABLED
-mb_exception_t mb_func_read_write_multiple_holding_registers(mb_t *mb, uint8_t *pdu, uint16_t *len)
+mb_exception_t mb_func_read_write_multiple_holding_registers(mb_t *mb, const mb_request_t *req,
+                                                             uint8_t *pdu, uint16_t *len)
 {
-    if (mb->callbacks == NULL || mb->callbacks->holding == NULL)
+    if (mb_data_callback(mb, MB_TABLE_HOLDING) == NULL || req->broadcast)
     {
         return MB_EX_ILLEGAL_FUNCTION;
     }
@@ -193,19 +219,26 @@ mb_exception_t mb_func_read_write_multiple_holding_registers(mb_t *mb, uint8_t *
         return MB_EX_ILLEGAL_DATA_ADDRESS;
     }
 
-    /* Write first, then read: the response reflects the write. */
-    mb_err_t status =
-        mb->callbacks->holding(mb->user, &pdu[RW_WRITE_VALUES_OFF], (uint16_t)(write_address + 1),
-                               write_count, MB_REG_WRITE);
-    if (status != MB_OK)
+    /* Both accesses are authorized before either is made. */
+    mb_request_t write = holding_access(req, MB_REG_WRITE, write_address, write_count);
+    mb_request_t read = holding_access(req, MB_REG_READ, read_address, read_count);
+    mb_exception_t exception = mb_authorize(mb, &write);
+    if (exception == MB_EX_NONE)
     {
-        return mb_error_to_exception(status);
+        exception = mb_authorize(mb, &read);
     }
-    status = mb->callbacks->holding(mb->user, &pdu[RSP_VALUES_OFF], (uint16_t)(read_address + 1),
-                                    read_count, MB_REG_READ);
-    if (status != MB_OK)
+    /* Write first, then read: the response reflects the write. */
+    if (exception == MB_EX_NONE)
     {
-        return mb_error_to_exception(status);
+        exception = mb_access(mb, &write, &pdu[RW_WRITE_VALUES_OFF]);
+    }
+    if (exception == MB_EX_NONE)
+    {
+        exception = mb_access(mb, &read, &pdu[RSP_VALUES_OFF]);
+    }
+    if (exception != MB_EX_NONE)
+    {
+        return exception;
     }
     pdu[RSP_BYTES_OFF] = (uint8_t)(read_count * 2);
     *len = (uint16_t)(RSP_VALUES_OFF + read_count * 2);

@@ -133,6 +133,23 @@ jobs:
           ./consumer-subdir/consumer | tee out.txt
           grep -q "ASCII 0" out.txt
 
+  security:
+    name: Security checks (trace, fuzz corpus replay)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Requirements trace
+        run: python3 .github/scripts/check-trace.py
+      - name: Allow AddressSanitizer with the runner's ASLR settings
+        run: sudo sysctl vm.mmap_rnd_bits=28
+      - name: Replay the fuzz seed corpus under ASan and UBSan
+        run: |
+          python3 fuzz/make_seeds.py corpus
+          gcc -g -std=c99 -Wall -Wextra -Wpedantic -Werror -DFUZZ_STANDALONE \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Ifuzz -Iinclude -Isrc fuzz/fuzz_modbusfree.c src/mb.c src/mb_*.c -o fuzz_replay
+          ./fuzz_replay corpus/*
+
   format:
     name: clang-format
     runs-on: ubuntu-24.04

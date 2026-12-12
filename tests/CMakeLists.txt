@@ -94,6 +94,7 @@ mbf_config_check(all_functions MB_TCP_ENABLED=1
 mbf_config_check(tx_complete_empty MB_RTU_TX_COMPLETE_EMPTY=1)
 mbf_config_check(no_asserts MB_ASSERT_ENABLED=0 MB_FUNC_HANDLERS_MAX=20)
 mbf_config_check(small_tables MB_FUNC_HANDLERS_MAX=10 MB_FUNC_OTHER_REP_SLAVEID_BUF=2)
+mbf_config_check(no_stats MB_STATS_ENABLED=0 MB_TCP_ENABLED=1)
 
 # The library must also build without CMake, from a copy of the example
 # configuration: compile it with nothing but the example on the include path.

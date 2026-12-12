@@ -47,13 +47,15 @@ typedef struct fake_port
     unsigned delay_calls;
     uint16_t last_delay_ms;
 
-    /* tcp */
+    /* tcp: data from the client not yet taken by the stack */
     uint16_t tcp_port;
-    uint8_t tcp_buf[300];
-    uint16_t tcp_len;
+    uint8_t tcp_rx[2048];
+    size_t tcp_rx_len;
+    size_t tcp_chunk; /* bytes per mb_port_on_tcp_data call, 0: all */
     unsigned tcp_responses;
     unsigned tcp_close_calls;
     unsigned tcp_disable_calls;
+    unsigned tcp_dropped_connections; /* closed after MB_EIO from the stack */
 
     /* event queue (port_events only) */
     bool ev_pending;
@@ -100,6 +102,13 @@ bool fake_event_pending(const fake_port_t *fp);
  * Returns the first non-OK status of mb_poll. */
 int fake_run(fake_port_t *fp);
 
+/* Data from the TCP client: queued, and offered to the stack in blocks of
+ * tcp_chunk bytes until it takes no more. fake_run() offers the rest again
+ * after every poll, like a port would. If the stack answers MB_EIO the
+ * connection is closed: the queue is dropped and the stack told. */
 void fake_tcp_request(fake_port_t *fp, const uint8_t *adu, size_t len);
+void fake_tcp_feed(fake_port_t *fp);
+/* The client reconnects. */
+void fake_tcp_reset(fake_port_t *fp);
 
 #endif

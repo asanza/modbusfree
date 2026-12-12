@@ -60,8 +60,39 @@ enum
     MB_STATE_ENABLED
 };
 
-/* Address used for TCP requests: TCP has no slave address on the wire. */
-#define MB_TCP_PSEUDO_ADDRESS 255
+/*
+ * Who owns the frame buffer (io.ser.hold, io.tcp.hold). The receiver writes
+ * into it only in MB_HOLD_NONE, and mb_poll() reads it only after claiming
+ * it, so a request is executed exactly as it was checked (SR-07).
+ *
+ *   NONE       the receiver owns the buffer.
+ *   WAITING    a complete frame waits for mb_poll(). A new frame from the
+ *              master cancels it: the master has given up on it.
+ *   EXECUTING  mb_poll() owns the buffer. Characters that arrive are not
+ *              stored; a serial frame is followed with a running checksum
+ *              (the "shadow") so it can be answered "busy" afterwards.
+ *   DRAINING   serial: mb_poll() is done, but a shadow frame is still
+ *              arriving; its end decides between NONE and BUSY.
+ *   BUSY       serial: a valid request arrived during execution and waits
+ *              for mb_poll() to answer it with exception 06.
+ */
+enum
+{
+    MB_HOLD_NONE,
+    MB_HOLD_WAITING,
+    MB_HOLD_EXECUTING,
+    MB_HOLD_DRAINING,
+    MB_HOLD_BUSY
+};
+
+/* What a transport's receive() found. */
+typedef enum
+{
+    MB_RX_NONE,    /* nothing to do: the frame was cancelled */
+    MB_RX_BAD,     /* bad checksum or format: dropped and counted */
+    MB_RX_REQUEST, /* a request to execute */
+    MB_RX_BUSY     /* a request to answer with exception 06 */
+} mb_rx_t;
 
 /* A transmission mode. All functions run in task context except the on_*
  * functions, which are called by the port, typically from interrupts. */
@@ -71,10 +102,14 @@ typedef struct mb_transport
     void (*start)(mb_t *mb);
     void (*stop)(mb_t *mb);
     void (*close)(mb_t *mb);
-    /* Returns the received frame. `pdu` points into a buffer with room for
-     * the response, which send() takes back. */
-    mb_err_t (*receive)(mb_t *mb, uint8_t *address, uint8_t **pdu, uint16_t *len);
-    mb_err_t (*send)(mb_t *mb, uint8_t address, uint8_t *pdu, uint16_t len);
+    /* Claims the received frame. `pdu` points into the frame buffer, which
+     * has room for the response; send() or release() gives it back. */
+    mb_rx_t (*receive)(mb_t *mb, uint8_t *unit, uint8_t **pdu, uint16_t *len);
+    /* Sends the response and releases the buffer. MB_EIO if the response
+     * was dropped (the master moved on) or the port failed. */
+    mb_err_t (*send)(mb_t *mb, uint8_t *pdu, uint16_t len);
+    /* Releases the buffer without a response. */
+    void (*release)(mb_t *mb);
     /* Received characters, from mb_port_on_rx (one), _rx_bytes or _rx_frame
      * (end_of_frame set). */
     bool (*on_rx_bytes)(mb_t *mb, const uint8_t *data, uint16_t len, bool end_of_frame);
@@ -109,6 +144,18 @@ static inline void mb_exit_critical(mb_t *mb)
     }
 }
 
+/* Counters. MB_COUNT where the caller already excludes the interrupt
+ * handlers (in them, or inside a critical section), MB_COUNT_LOCKED from
+ * task context otherwise. */
+#if MB_STATS_ENABLED
+void mb_count_locked(mb_t *mb, uint32_t *counter);
+#define MB_COUNT(mb, field) ((mb)->stats.field++)
+#define MB_COUNT_LOCKED(mb, field) mb_count_locked((mb), &(mb)->stats.field)
+#else
+#define MB_COUNT(mb, field) ((void)0)
+#define MB_COUNT_LOCKED(mb, field) ((void)0)
+#endif
+
 /* Big endian 16 bit value at p. */
 static inline uint16_t mb_get_u16(const uint8_t *p)
 {
@@ -125,5 +172,27 @@ static inline bool mb_address_range_ok(uint16_t address, uint16_t count)
 {
     return (uint32_t)address + count <= 0xFFFFu;
 }
+
+/* Data access for the built-in handlers: the callback of `req->table`, or
+ * NULL if the application has none. */
+mb_data_cb_t mb_data_callback(const mb_t *mb, mb_table_t table);
+
+/* Asks authorize() about `req`. MB_EX_NONE if allowed. */
+mb_exception_t mb_authorize(mb_t *mb, const mb_request_t *req);
+
+/* Calls the data callback for `req` (already authorized). */
+mb_exception_t mb_access(mb_t *mb, const mb_request_t *req, uint8_t *buf);
+
+#if MB_RTU_ENABLED || MB_ASCII_ENABLED
+/* Frame ownership shared by RTU and ASCII (mb_ser.c). The first three run
+ * in the receive interrupt, the others in mb_poll(). */
+void mb_ser_frame_start(mb_t *mb);
+bool mb_ser_frame_byte(mb_t *mb, uint8_t byte, uint16_t max);
+bool mb_ser_frame_end(mb_t *mb, bool complete);
+mb_rx_t mb_ser_receive(mb_t *mb, uint8_t *unit, uint8_t **pdu, uint16_t *len);
+bool mb_ser_may_send(mb_t *mb);
+void mb_ser_release(mb_t *mb);
+void mb_ser_reset(mb_t *mb);
+#endif
 
 #endif

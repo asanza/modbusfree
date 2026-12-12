@@ -37,15 +37,22 @@
 
 #include "mb_internal.h"
 
+#include <string.h>
+
 #if MB_TCP_ENABLED
 
-/* MBAP header: transaction id, protocol id, length, unit id. */
+#define TCP (mb->io.tcp)
+
+/* MBAP header: transaction id, protocol id, length, unit id. The length
+ * counts the unit id and the PDU. */
 #define MBAP_TID 0
 #define MBAP_PID 2
 #define MBAP_LEN 4
 #define MBAP_UID 6
 #define MBAP_SIZE 7
 #define MBAP_PROTOCOL_ID 0
+#define MBAP_LEN_MIN (1 + MB_PDU_SIZE_MIN)
+#define MBAP_LEN_MAX (1 + MB_PDU_SIZE_MAX)
 
 static mb_err_t tcp_init(mb_t *mb, const mb_config_t *config)
 {
@@ -55,7 +62,11 @@ static mb_err_t tcp_init(mb_t *mb, const mb_config_t *config)
 
 static void tcp_start(mb_t *mb)
 {
-    (void)mb;
+    mb_enter_critical(mb);
+    TCP.hold = MB_HOLD_NONE;
+    TCP.interrupted = false;
+    TCP.pos = 0;
+    mb_exit_critical(mb);
 }
 
 static void tcp_stop(mb_t *mb)
@@ -74,57 +85,172 @@ static void tcp_close(mb_t *mb)
     }
 }
 
-static mb_err_t tcp_receive(mb_t *mb, uint8_t *address, uint8_t **pdu, uint16_t *len)
+static uint16_t adu_size(const mb_t *mb)
 {
-    uint8_t *adu = NULL;
-    uint16_t adu_len = 0;
+    return (uint16_t)(MBAP_UID + mb_get_u16(&TCP.buf[MBAP_LEN]));
+}
 
-    if (!mb->port->tcp_get_request(mb->port_ctx, &adu, &adu_len) || adu == NULL)
+mb_err_t mb_port_on_tcp_data(mb_t *mb, const uint8_t *data, uint16_t len, uint16_t *taken)
+{
+    if (taken != NULL)
     {
-        return MB_EIO;
+        *taken = 0;
     }
-    /* Header plus at least a function code, and a PDU that fits. */
-    if (adu_len < MBAP_SIZE + MB_PDU_SIZE_MIN || adu_len > MBAP_SIZE + MB_PDU_SIZE_MAX)
+    if (mb == NULL || taken == NULL || (data == NULL && len != 0))
     {
-        return MB_EIO;
+        return MB_EINVAL;
     }
-    if (mb_get_u16(&adu[MBAP_PID]) != MBAP_PROTOCOL_ID)
+    if (mb->state != MB_STATE_ENABLED || mb->transport != &mb_tcp_transport)
     {
-        return MB_EIO;
-    }
-    /* The length field counts the unit id and the PDU. */
-    if (mb_get_u16(&adu[MBAP_LEN]) != adu_len - (MBAP_SIZE - 1))
-    {
-        return MB_EIO;
+        return MB_EILLSTATE;
     }
 
-    *pdu = &adu[MBAP_SIZE];
-    *len = (uint16_t)(adu_len - MBAP_SIZE);
-    /* TCP has no slave address: answer every unit id. */
-    *address = MB_TCP_PSEUDO_ADDRESS;
+    mb_enter_critical(mb);
+    bool free = TCP.hold == MB_HOLD_NONE;
+    mb_exit_critical(mb);
+    if (!free)
+    {
+        return MB_OK; /* a request waits for its response: keep the data */
+    }
+
+    /* The buffer is ours until the ADU is complete. */
+    uint16_t n = 0;
+    while (n < len)
+    {
+        uint16_t pos = TCP.pos;
+        uint16_t want =
+            pos < MBAP_SIZE ? (uint16_t)(MBAP_SIZE - pos) : (uint16_t)(adu_size(mb) - pos);
+        uint16_t chunk = (uint16_t)(len - n) < want ? (uint16_t)(len - n) : want;
+        memcpy(&TCP.buf[pos], &data[n], chunk);
+        n = (uint16_t)(n + chunk);
+        pos = (uint16_t)(pos + chunk);
+        TCP.pos = pos;
+
+        if (pos == MBAP_SIZE)
+        {
+            /* Check the header before taking the rest of the ADU. */
+            uint16_t mbap_len = mb_get_u16(&TCP.buf[MBAP_LEN]);
+            if (mb_get_u16(&TCP.buf[MBAP_PID]) != MBAP_PROTOCOL_ID || mbap_len < MBAP_LEN_MIN ||
+                mbap_len > MBAP_LEN_MAX)
+            {
+                TCP.pos = 0;
+                *taken = n;
+                MB_COUNT_LOCKED(mb, bus_errors);
+                return MB_EIO;
+            }
+        }
+        if (pos > MBAP_SIZE - 1 && pos == adu_size(mb))
+        {
+            /* Complete: hold it for mb_poll(), and take nothing more. */
+            *taken = n;
+            mb_enter_critical(mb);
+            TCP.hold = MB_HOLD_WAITING;
+            TCP.interrupted = false;
+            MB_COUNT(mb, bus_messages);
+            mb_exit_critical(mb);
+            if (!mb_port_post_event(mb, MB_EV_FRAME_RECEIVED))
+            {
+                mb_enter_critical(mb);
+                if (TCP.hold == MB_HOLD_WAITING)
+                {
+                    TCP.hold = MB_HOLD_NONE;
+                    TCP.pos = 0;
+                    MB_COUNT(mb, cancelled);
+                }
+                mb_exit_critical(mb);
+            }
+            return MB_OK;
+        }
+    }
+    *taken = n;
     return MB_OK;
 }
 
-static mb_err_t tcp_send(mb_t *mb, uint8_t address, uint8_t *pdu, uint16_t len)
+void mb_port_on_tcp_reset(mb_t *mb)
 {
-    (void)address;
-    MB_ASSERT(len <= MB_PDU_SIZE_MAX);
-
-    /* The response replaces the request in the port's buffer, so the
-     * transaction id, protocol id and unit id are already in place. */
-    uint8_t *adu = pdu - MBAP_SIZE;
-    uint16_t mbap_len = (uint16_t)(len + 1);
-    adu[MBAP_LEN] = (uint8_t)(mbap_len >> 8);
-    adu[MBAP_LEN + 1] = (uint8_t)(mbap_len & 0xFF);
-
-    if (!mb->port->tcp_send_response(mb->port_ctx, adu, (uint16_t)(len + MBAP_SIZE)))
+    if (mb == NULL || mb->transport != &mb_tcp_transport)
     {
-        return MB_EIO;
+        return;
     }
-    return MB_OK;
+    mb_enter_critical(mb);
+    switch (TCP.hold)
+    {
+    case MB_HOLD_NONE:
+        TCP.pos = 0;
+        break;
+    case MB_HOLD_WAITING:
+        TCP.hold = MB_HOLD_NONE;
+        TCP.pos = 0;
+        MB_COUNT(mb, cancelled);
+        break;
+    default:
+        /* Executing: the response has no one to go to. */
+        TCP.interrupted = true;
+        break;
+    }
+    mb_exit_critical(mb);
 }
 
-/* No interrupt hooks: the TCP port posts MB_EV_FRAME_RECEIVED itself. */
+static mb_rx_t tcp_receive(mb_t *mb, uint8_t *unit, uint8_t **pdu, uint16_t *len)
+{
+    mb_enter_critical(mb);
+    bool claimed = TCP.hold == MB_HOLD_WAITING;
+    if (claimed)
+    {
+        TCP.hold = MB_HOLD_EXECUTING;
+    }
+    mb_exit_critical(mb);
+    if (!claimed)
+    {
+        return MB_RX_NONE;
+    }
+    *unit = TCP.buf[MBAP_UID];
+    *pdu = &TCP.buf[MBAP_SIZE];
+    *len = (uint16_t)(TCP.pos - MBAP_SIZE);
+    return MB_RX_REQUEST;
+}
+
+static void tcp_release(mb_t *mb)
+{
+    mb_enter_critical(mb);
+    TCP.hold = MB_HOLD_NONE;
+    TCP.interrupted = false;
+    TCP.pos = 0;
+    mb_exit_critical(mb);
+}
+
+static mb_err_t tcp_send(mb_t *mb, uint8_t *pdu, uint16_t len)
+{
+    mb_err_t status = MB_OK;
+
+    /* The response replaces the request in the buffer, so the transaction
+     * id, protocol id and unit id are already in place. */
+    (void)pdu;
+    MB_ASSERT(pdu == &TCP.buf[MBAP_SIZE] && len <= MB_PDU_SIZE_MAX);
+    mb_enter_critical(mb);
+    bool interrupted = TCP.interrupted;
+    mb_exit_critical(mb);
+    if (interrupted)
+    {
+        MB_COUNT_LOCKED(mb, dropped);
+        MB_COUNT_LOCKED(mb, no_responses);
+        status = MB_EIO;
+    }
+    else
+    {
+        uint16_t mbap_len = (uint16_t)(len + 1);
+        TCP.buf[MBAP_LEN] = (uint8_t)(mbap_len >> 8);
+        TCP.buf[MBAP_LEN + 1] = (uint8_t)(mbap_len & 0xFF);
+        if (!mb->port->tcp_send(mb->port_ctx, TCP.buf, (uint16_t)(len + MBAP_SIZE)))
+        {
+            status = MB_EIO;
+        }
+    }
+    /* Only now may the next request overwrite the buffer. */
+    tcp_release(mb);
+    return status;
+}
+
 const mb_transport_t mb_tcp_transport = {
     .init = tcp_init,
     .start = tcp_start,
@@ -132,6 +258,7 @@ const mb_transport_t mb_tcp_transport = {
     .close = tcp_close,
     .receive = tcp_receive,
     .send = tcp_send,
+    .release = tcp_release,
 };
 
 #endif

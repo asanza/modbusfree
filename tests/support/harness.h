@@ -78,6 +78,10 @@ uint8_t h_slave_address(void);
 /* Feeds bytes to the receiver interrupt handler, one by one. */
 void h_rx_bytes(const uint8_t *data, size_t len);
 
+/* Delivers characters even though the stack has the receiver disabled: a
+ * port that breaks the contract (an RS-485 echo, for example). */
+void h_rx_bytes_while_disabled(const uint8_t *data, size_t len);
+
 /* Calls the timer-expired handler if the timer is enabled.
  * Returns true if the timer was enabled. */
 bool h_timer_fire(void);
@@ -107,9 +111,20 @@ void h_tx_clear(void);
 
 /* --------------------------------- TCP ---------------------------------- */
 
-/* Hands a complete Modbus TCP ADU to the stack as if the TCP port had
- * received it, and posts the frame-received event. */
+/* Data from the TCP client, offered to the stack like a port would (in
+ * blocks, the rest again after each poll). */
 void h_tcp_request(const uint8_t *adu, size_t len);
+/* Bytes from the client the stack has not taken yet. */
+size_t h_tcp_pending(void);
+/* Connections closed because the stack said the data was not Modbus. */
+unsigned h_tcp_dropped_connections(void);
+/* The client reconnects. */
+void h_tcp_reset(void);
+/* Unit id given to the next h_setup()/h_init_only() (mb_config_t.tcp_unit_id);
+ * h_teardown() sets it back to 0. */
+void h_tcp_unit_id(uint8_t id);
+/* Bytes per mb_port_on_tcp_data() call (0: all at once). */
+void h_tcp_chunk(size_t n);
 
 /* Number of responses sent by the TCP port; the last one is in h_tx_data. */
 unsigned h_tcp_responses(void);
@@ -121,6 +136,59 @@ unsigned h_tcp_responses(void);
  * -1 if there was no response. Framing of the response (CRC, LRC, MBAP, the
  * address echo) is verified and fails the test if wrong. */
 int h_transact(uint8_t address, const uint8_t *pdu, size_t len, uint8_t *rsp, size_t cap);
+
+/* --------------------- requests seen by the callbacks -------------------- */
+
+/* Mirrors mb_table_t. */
+enum
+{
+    H_TABLE_NONE,
+    H_TABLE_COILS,
+    H_TABLE_DISCRETE,
+    H_TABLE_INPUT,
+    H_TABLE_HOLDING,
+    H_TABLE_FILE
+};
+
+/* An mb_request_t as a callback, authorize() or a handler saw it. */
+typedef struct
+{
+    uint8_t function_code;
+    uint8_t unit;
+    bool broadcast;
+    int table;
+    int write;
+    uint16_t address;
+    uint16_t count;
+    uint16_t file;
+} h_request_t;
+
+/* The last data access a callback was asked for. */
+const h_request_t *h_last_access(void);
+
+/* authorize() is installed and logs every call (the last 8 are kept). It
+ * answers `code` (an H_E* error) for accesses to `table` (-1: any) in
+ * direction `write` (-1: any), and H_OK otherwise. h_setup() clears the
+ * rule. */
+void h_deny(int table, int write, int code);
+unsigned h_authorize_calls(void);
+const h_request_t *h_authorize_log(unsigned i);
+
+/* The request the last custom handler saw. */
+const h_request_t *h_handler_request(void);
+
+/* Runs `fn` inside the next data callback, while a request executes: to
+ * deliver characters or timer interrupts at that moment. */
+void h_during_next_callback(void (*fn)(void));
+
+/* Counters (mb_get_stats); order as in mb_stats_t. */
+typedef struct
+{
+    uint32_t bus_messages, bus_errors, exceptions, server_messages, no_responses, busy, overruns,
+        cancelled, dropped, denied, port_errors;
+} h_stats_t;
+h_stats_t h_stats(void);
+void h_clear_stats(void);
 
 /* ------------------------------ API calls ------------------------------- */
 

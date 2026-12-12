@@ -57,13 +57,6 @@ static bool tcp_init(void *ctx, uint16_t port)
     (void)port;
     return true;
 }
-static bool tcp_get(void *ctx, uint8_t **adu, uint16_t *len)
-{
-    (void)ctx;
-    (void)adu;
-    (void)len;
-    return false;
-}
 static bool tcp_send(void *ctx, const uint8_t *adu, uint16_t len)
 {
     (void)ctx;
@@ -85,14 +78,13 @@ static const mb_port_ops_t ops = {
 #endif
 #if MB_TCP_ENABLED
     .tcp_init = tcp_init,
-    .tcp_get_request = tcp_get,
-    .tcp_send_response = tcp_send,
+    .tcp_send = tcp_send,
 #endif
 };
 
 /* The port table only holds the functions of the enabled transports. */
 #define SERIAL_OPS 11
-#define TCP_OPS 5
+#define TCP_OPS 4
 #define COMMON_OPS 4
 typedef char ops_table_has_only_enabled_transports
     [sizeof(mb_port_ops_t) ==
@@ -121,8 +113,20 @@ static int check_mode(mb_mode_t mode)
         (void)mb_port_on_rx(&mb);
         (void)mb_port_on_timer(&mb);
 #endif
+#if MB_TCP_ENABLED
+        if (mode == MB_MODE_TCP)
+        {
+            static const uint8_t adu[] = {0, 1, 0, 0, 0, 2, 1, 0x11};
+            uint16_t taken = 0;
+            (void)mb_port_on_tcp_data(&mb, adu, sizeof(adu), &taken);
+            mb_port_on_tcp_reset(&mb);
+        }
+#endif
         (void)mb_poll(&mb);
     }
+    mb_stats_t stats;
+    mb_get_stats(&mb, &stats);
+    mb_clear_stats(&mb);
     (void)mb_set_slave_id(&mb, 1, true, NULL, 0);
     if (mb_disable(&mb) != MB_OK || mb_close(&mb) != MB_OK)
     {

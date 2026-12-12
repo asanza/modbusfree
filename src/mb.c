@@ -104,7 +104,7 @@ static bool serial_ops_complete(const mb_port_ops_t *p)
 #if MB_TCP_ENABLED
 static bool tcp_ops_complete(const mb_port_ops_t *p)
 {
-    return p->tcp_init != NULL && p->tcp_get_request != NULL && p->tcp_send_response != NULL;
+    return p->tcp_init != NULL && p->tcp_send != NULL;
 }
 #endif
 
@@ -139,6 +139,55 @@ mb_exception_t mb_error_to_exception(mb_err_t error)
     default:
         return MB_EX_SLAVE_DEVICE_FAILURE;
     }
+}
+
+mb_data_cb_t mb_data_callback(const mb_t *mb, mb_table_t table)
+{
+    const mb_callbacks_t *cb = mb->callbacks;
+    if (cb == NULL)
+    {
+        return NULL;
+    }
+    switch (table)
+    {
+    case MB_TABLE_COILS:
+        return cb->coils;
+    case MB_TABLE_DISCRETE:
+        return cb->discrete;
+    case MB_TABLE_INPUT:
+        return cb->input;
+    case MB_TABLE_HOLDING:
+        return cb->holding;
+    case MB_TABLE_FILE:
+        return cb->file;
+    default:
+        return NULL;
+    }
+}
+
+mb_exception_t mb_authorize(mb_t *mb, const mb_request_t *req)
+{
+    if (mb->callbacks == NULL || mb->callbacks->authorize == NULL)
+    {
+        return MB_EX_NONE;
+    }
+    mb_err_t status = mb->callbacks->authorize(mb->user, req);
+    if (status == MB_OK)
+    {
+        return MB_EX_NONE;
+    }
+    MB_COUNT_LOCKED(mb, denied);
+    return mb_error_to_exception(status);
+}
+
+mb_exception_t mb_access(mb_t *mb, const mb_request_t *req, uint8_t *buf)
+{
+    mb_data_cb_t cb = mb_data_callback(mb, req->table);
+    if (cb == NULL)
+    {
+        return MB_EX_ILLEGAL_FUNCTION;
+    }
+    return mb_error_to_exception(cb(mb->user, req, buf));
 }
 
 /* ------------------------------ life cycle ----------------------------- */
@@ -207,7 +256,7 @@ mb_err_t mb_init(mb_t *mb, const mb_config_t *config)
     mb->callbacks = config->callbacks;
     mb->user = config->user;
     mb->mode = (uint8_t)config->mode;
-    mb->address = serial ? config->slave_address : MB_TCP_PSEUDO_ADDRESS;
+    mb->address = serial ? config->slave_address : config->tcp_unit_id;
     mb->tx_delay_ms = serial ? config->tx_delay_ms : 0;
 
     for (size_t i = 0; default_handlers[i].handler != NULL; i++)
@@ -276,28 +325,88 @@ mb_err_t mb_close(mb_t *mb)
 
 /* -------------------------------- poll --------------------------------- */
 
-static mb_err_t execute(mb_t *mb)
+static mb_err_t respond(mb_t *mb, uint8_t *pdu, uint16_t len)
 {
-    uint8_t *pdu = mb->frame;
-    uint16_t len = mb->frame_len;
-    uint8_t function_code = pdu[MB_PDU_FUNC_OFF];
-    mb_exception_t exception = MB_EX_ILLEGAL_FUNCTION;
-
-    if (function_code != MB_FUNC_NONE && (function_code & MB_FUNC_ERROR) == 0)
+#if MB_RTU_ENABLED || MB_ASCII_ENABLED
+    if (mb->tx_delay_ms != 0)
     {
-        for (size_t i = 0; i < MB_FUNC_HANDLERS_MAX; i++)
+        mb->port->delay_ms(mb->port_ctx, mb->tx_delay_ms);
+    }
+#endif
+    return mb->transport->send(mb, pdu, len);
+}
+
+static mb_handler_t find_handler(const mb_t *mb, uint8_t function_code)
+{
+    if (function_code == MB_FUNC_NONE || (function_code & MB_FUNC_ERROR) != 0)
+    {
+        return NULL;
+    }
+    for (size_t i = 0; i < MB_FUNC_HANDLERS_MAX; i++)
+    {
+        if (mb->handlers[i].function_code == function_code)
         {
-            if (mb->handlers[i].function_code == function_code)
-            {
-                exception = mb->handlers[i].handler(mb, pdu, &len);
-                break;
-            }
+            return mb->handlers[i].handler;
         }
+    }
+    return NULL;
+}
+
+/* Receives, checks, executes and answers one frame. The transport keeps the
+ * frame buffer from the receiver from the moment it is claimed until it is
+ * sent or released, so what runs is what was checked. */
+static mb_err_t process_frame(mb_t *mb)
+{
+    uint8_t unit = 0;
+    uint8_t *pdu = NULL;
+    uint16_t len = 0;
+
+    switch (mb->transport->receive(mb, &unit, &pdu, &len))
+    {
+    case MB_RX_NONE:
+        return MB_OK;
+    case MB_RX_BAD:
+        return MB_EIO;
+    case MB_RX_BUSY:
+        /* A request that arrived while another was executing. */
+        MB_COUNT_LOCKED(mb, server_messages);
+        MB_COUNT_LOCKED(mb, exceptions);
+        MB_COUNT_LOCKED(mb, busy);
+        pdu[0] = (uint8_t)(pdu[0] | MB_FUNC_ERROR);
+        pdu[1] = (uint8_t)MB_EX_SLAVE_BUSY;
+        return respond(mb, pdu, 2);
+    case MB_RX_REQUEST:
+    default:
+        break;
+    }
+
+    bool serial = mb->mode != MB_MODE_TCP;
+    mb_request_t req;
+    memset(&req, 0, sizeof(req));
+    req.function_code = pdu[MB_PDU_FUNC_OFF];
+    req.unit = unit;
+    req.broadcast = serial && unit == MB_ADDRESS_BROADCAST;
+    bool addressed =
+        serial ? (unit == mb->address || req.broadcast) : (mb->address == 0 || unit == mb->address);
+    if (!addressed)
+    {
+        mb->transport->release(mb);
+        return MB_OK;
+    }
+    MB_COUNT_LOCKED(mb, server_messages);
+
+    mb_exception_t exception = MB_EX_ILLEGAL_FUNCTION;
+    mb_handler_t handler = find_handler(mb, req.function_code);
+    if (handler != NULL)
+    {
+        exception = handler(mb, &req, pdu, &len);
     }
 
     /* Broadcasts are executed but never answered. */
-    if (mb->rcv_address == MB_ADDRESS_BROADCAST)
+    if (req.broadcast)
     {
+        MB_COUNT_LOCKED(mb, no_responses);
+        mb->transport->release(mb);
         return MB_OK;
     }
 
@@ -309,22 +418,20 @@ static mb_err_t execute(mb_t *mb)
     if (exception != MB_EX_NONE)
     {
         len = 0;
-        pdu[len++] = (uint8_t)(function_code | MB_FUNC_ERROR);
+        pdu[len++] = (uint8_t)(req.function_code | MB_FUNC_ERROR);
         pdu[len++] = (uint8_t)exception;
+        MB_COUNT_LOCKED(mb, exceptions);
+        if (exception == MB_EX_SLAVE_BUSY)
+        {
+            MB_COUNT_LOCKED(mb, busy);
+        }
     }
-#if MB_RTU_ENABLED || MB_ASCII_ENABLED
-    if (mb->tx_delay_ms != 0)
-    {
-        mb->port->delay_ms(mb->port_ctx, mb->tx_delay_ms);
-    }
-#endif
-    return mb->transport->send(mb, mb->address, pdu, len);
+    return respond(mb, pdu, len);
 }
 
 mb_err_t mb_poll(mb_t *mb)
 {
     mb_event_t event;
-    mb_err_t status = MB_OK;
 
     if (mb == NULL || mb->state != MB_STATE_ENABLED)
     {
@@ -334,31 +441,11 @@ mb_err_t mb_poll(mb_t *mb)
     {
         return MB_OK;
     }
-
-    switch (event)
+    if (event == MB_EV_FRAME_RECEIVED)
     {
-    case MB_EV_READY:
-    case MB_EV_FRAME_SENT:
-        break;
-
-    case MB_EV_FRAME_RECEIVED:
-        status = mb->transport->receive(mb, &mb->rcv_address, &mb->frame, &mb->frame_len);
-        if (status == MB_OK &&
-            (mb->rcv_address == mb->address || mb->rcv_address == MB_ADDRESS_BROADCAST))
-        {
-            (void)mb_port_post_event(mb, MB_EV_EXECUTE);
-        }
-        break;
-
-    case MB_EV_EXECUTE:
-        MB_ASSERT(mb->frame != NULL && mb->frame_len >= MB_PDU_SIZE_MIN);
-        status = execute(mb);
-        break;
-
-    default:
-        break;
+        return process_frame(mb);
     }
-    return status;
+    return MB_OK; /* MB_EV_READY, MB_EV_FRAME_SENT */
 }
 
 bool mb_event_pending(const mb_t *mb)
@@ -425,6 +512,52 @@ mb_err_t mb_register_handler(mb_t *mb, uint8_t function_code, mb_handler_t handl
 void *mb_get_user(const mb_t *mb)
 {
     return mb->user;
+}
+
+/* ------------------------------- counters ------------------------------ */
+
+#if MB_STATS_ENABLED
+void mb_count_locked(mb_t *mb, uint32_t *counter)
+{
+    mb_enter_critical(mb);
+    (*counter)++;
+    mb_exit_critical(mb);
+}
+#endif
+
+void mb_get_stats(mb_t *mb, mb_stats_t *stats)
+{
+    if (stats == NULL)
+    {
+        return;
+    }
+    memset(stats, 0, sizeof(*stats));
+#if MB_STATS_ENABLED
+    if (mb == NULL || mb->port == NULL)
+    {
+        return;
+    }
+    mb_enter_critical(mb);
+    *stats = mb->stats;
+    mb_exit_critical(mb);
+#else
+    (void)mb;
+#endif
+}
+
+void mb_clear_stats(mb_t *mb)
+{
+#if MB_STATS_ENABLED
+    if (mb == NULL || mb->port == NULL)
+    {
+        return;
+    }
+    mb_enter_critical(mb);
+    memset(&mb->stats, 0, sizeof(mb->stats));
+    mb_exit_critical(mb);
+#else
+    (void)mb;
+#endif
 }
 
 /* ------------------------------ port entry ----------------------------- */

@@ -66,8 +66,13 @@ mb_err_t mb_set_slave_id(mb_t *mb, uint8_t slave_id, bool is_running, const uint
 }
 
 /* Response: fc, bytes(1), slave id, run indicator, additional data */
-mb_exception_t mb_func_report_slave_id(mb_t *mb, uint8_t *pdu, uint16_t *len)
+mb_exception_t mb_func_report_slave_id(mb_t *mb, const mb_request_t *req, uint8_t *pdu,
+                                       uint16_t *len)
 {
+    if (req->broadcast)
+    {
+        return MB_EX_ILLEGAL_FUNCTION; /* a read by broadcast has no one to answer to */
+    }
     pdu[MB_PDU_DATA_OFF] = (uint8_t)mb->slave_id_len;
     memcpy(&pdu[MB_PDU_DATA_OFF + 1], mb->slave_id, mb->slave_id_len);
     *len = (uint16_t)(MB_PDU_DATA_OFF + 1 + mb->slave_id_len);

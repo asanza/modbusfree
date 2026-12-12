@@ -36,38 +36,82 @@ static fake_port_t g_port;
 static h_mode_t g_mode;
 static uint8_t g_address;
 static unsigned g_handler_calls;
+static uint8_t g_tcp_unit_id;
 
 /* ----------------------------- callbacks ------------------------------ */
 
-static mb_err_t cb_input(void *user, uint8_t *buf, uint16_t address, uint16_t count)
+static h_request_t g_last_access;
+static h_request_t g_handler_req;
+static h_request_t g_auth_log[8];
+static unsigned g_auth_calls;
+static int g_deny_table, g_deny_write, g_deny_code;
+static void (*g_during)(void);
+
+static h_request_t to_h(const mb_request_t *req)
 {
-    return (mb_err_t)model_input(user, buf, address, count);
+    h_request_t r = {req->function_code,        req->unit,    req->broadcast, (int)req->table,
+                     req->mode == MB_REG_WRITE, req->address, req->count,     req->file};
+    return r;
 }
 
-static mb_err_t cb_holding(void *user, uint8_t *buf, uint16_t address, uint16_t count,
-                           mb_reg_mode_t mode)
+/* Logs the access and runs the "during the next callback" hook. */
+static void seen(const mb_request_t *req)
 {
-    return (mb_err_t)model_holding(user, buf, address, count, mode == MB_REG_WRITE);
+    g_last_access = to_h(req);
+    void (*fn)(void) = g_during;
+    if (fn != NULL)
+    {
+        g_during = NULL;
+        fn();
+    }
 }
 
-static mb_err_t cb_coils(void *user, uint8_t *buf, uint16_t address, uint16_t count,
-                         mb_reg_mode_t mode)
+static mb_err_t cb_authorize(void *user, const mb_request_t *req)
 {
-    return (mb_err_t)model_coils(user, buf, address, count, mode == MB_REG_WRITE);
+    (void)user;
+    g_auth_log[g_auth_calls % 8] = to_h(req);
+    g_auth_calls++;
+    if ((g_deny_table < 0 || g_deny_table == (int)req->table) &&
+        (g_deny_write < 0 || g_deny_write == (req->mode == MB_REG_WRITE)))
+    {
+        return (mb_err_t)g_deny_code;
+    }
+    return MB_OK;
 }
 
-static mb_err_t cb_discrete(void *user, uint8_t *buf, uint16_t address, uint16_t count)
+static mb_err_t cb_input(void *user, const mb_request_t *req, uint8_t *buf)
 {
-    return (mb_err_t)model_discrete(user, buf, address, count);
+    seen(req);
+    return (mb_err_t)model_input(user, buf, req->address, req->count);
 }
 
-static mb_err_t cb_file(void *user, uint8_t *buf, uint16_t file, uint16_t record, uint16_t count,
-                        mb_reg_mode_t mode)
+static mb_err_t cb_holding(void *user, const mb_request_t *req, uint8_t *buf)
 {
-    return (mb_err_t)model_file(user, buf, file, record, count, mode == MB_REG_WRITE);
+    seen(req);
+    return (mb_err_t)model_holding(user, buf, req->address, req->count, req->mode == MB_REG_WRITE);
+}
+
+static mb_err_t cb_coils(void *user, const mb_request_t *req, uint8_t *buf)
+{
+    seen(req);
+    return (mb_err_t)model_coils(user, buf, req->address, req->count, req->mode == MB_REG_WRITE);
+}
+
+static mb_err_t cb_discrete(void *user, const mb_request_t *req, uint8_t *buf)
+{
+    seen(req);
+    return (mb_err_t)model_discrete(user, buf, req->address, req->count);
+}
+
+static mb_err_t cb_file(void *user, const mb_request_t *req, uint8_t *buf)
+{
+    seen(req);
+    return (mb_err_t)model_file(user, buf, req->file, req->address, req->count,
+                                req->mode == MB_REG_WRITE);
 }
 
 static const mb_callbacks_t callbacks = {
+    .authorize = cb_authorize,
     .input = cb_input,
     .holding = cb_holding,
     .coils = cb_coils,
@@ -75,31 +119,66 @@ static const mb_callbacks_t callbacks = {
     .file = cb_file,
 };
 
+const h_request_t *h_last_access(void)
+{
+    return &g_last_access;
+}
+
+void h_deny(int table, int write, int code)
+{
+    g_deny_table = table;
+    g_deny_write = write;
+    g_deny_code = code;
+}
+
+unsigned h_authorize_calls(void)
+{
+    return g_auth_calls;
+}
+
+const h_request_t *h_authorize_log(unsigned i)
+{
+    return &g_auth_log[i % 8];
+}
+
+const h_request_t *h_handler_request(void)
+{
+    return &g_handler_req;
+}
+
+void h_during_next_callback(void (*fn)(void))
+{
+    g_during = fn;
+}
+
 /* -------------------------- custom handlers --------------------------- */
 
-static mb_exception_t handler_a(mb_t *mb, uint8_t *pdu, uint16_t *len)
+static mb_exception_t handler_a(mb_t *mb, const mb_request_t *req, uint8_t *pdu, uint16_t *len)
 {
     TEST_ASSERT_EQUAL_PTR(&g_mb, mb);
+    g_handler_req = to_h(req);
     g_handler_calls++;
     pdu[1] = 0xA1;
     *len = 2;
     return MB_EX_NONE;
 }
 
-static mb_exception_t handler_b(mb_t *mb, uint8_t *pdu, uint16_t *len)
+static mb_exception_t handler_b(mb_t *mb, const mb_request_t *req, uint8_t *pdu, uint16_t *len)
 {
     (void)mb;
+    g_handler_req = to_h(req);
     g_handler_calls++;
     pdu[1] = 0xB2;
     *len = 2;
     return MB_EX_NONE;
 }
 
-static mb_exception_t handler_exc(mb_t *mb, uint8_t *pdu, uint16_t *len)
+static mb_exception_t handler_exc(mb_t *mb, const mb_request_t *req, uint8_t *pdu, uint16_t *len)
 {
     (void)mb;
     (void)pdu;
     (void)len;
+    g_handler_req = to_h(req);
     g_handler_calls++;
     return MB_EX_SLAVE_DEVICE_FAILURE;
 }
@@ -169,6 +248,14 @@ int h_init_only(h_mode_t mode, uint8_t slave_address, uint32_t baud)
 {
     model_reset(&g_model);
     fake_reset(&g_port, &g_mb, USE_PORT_EVENTS);
+    memset(&g_last_access, 0, sizeof(g_last_access));
+    memset(&g_handler_req, 0, sizeof(g_handler_req));
+    memset(g_auth_log, 0, sizeof(g_auth_log));
+    g_auth_calls = 0;
+    g_deny_table = -1;
+    g_deny_write = -1;
+    g_deny_code = MB_OK;
+    g_during = NULL;
     memset(&g_mb, 0xA5, sizeof(g_mb)); /* mb_init must not rely on zeroed memory */
     g_mode = mode;
     g_address = slave_address;
@@ -187,6 +274,7 @@ int h_init_only(h_mode_t mode, uint8_t slave_address, uint32_t baud)
         .parity = MB_PAR_EVEN,
         .stop_bits = 1,
         .tcp_port = 502,
+        .tcp_unit_id = g_tcp_unit_id,
     };
     return mb_init(&g_mb, &cfg);
 }
@@ -225,6 +313,7 @@ int h_poll(void)
 
 void h_teardown(void)
 {
+    g_tcp_unit_id = 0;
     (void)mb_disable(&g_mb);
     (void)mb_close(&g_mb);
 }
@@ -244,6 +333,22 @@ uint8_t h_slave_address(void)
 void h_rx_bytes(const uint8_t *data, size_t len)
 {
     fake_rx(&g_port, data, len);
+}
+
+void h_rx_bytes_while_disabled(const uint8_t *data, size_t len)
+{
+    if (g_port.buffered)
+    {
+        (void)mb_port_on_rx_bytes(&g_mb, data, (uint16_t)len);
+        return;
+    }
+    for (size_t i = 0; i < len; i++)
+    {
+        g_port.rx_byte = data[i];
+        g_port.in_rx_isr = true;
+        (void)mb_port_on_rx(&g_mb);
+        g_port.in_rx_isr = false;
+    }
 }
 
 bool h_timer_fire(void)
@@ -328,6 +433,46 @@ void h_tx_clear(void)
 void h_tcp_request(const uint8_t *adu, size_t len)
 {
     fake_tcp_request(&g_port, adu, len);
+}
+
+size_t h_tcp_pending(void)
+{
+    return g_port.tcp_rx_len;
+}
+
+unsigned h_tcp_dropped_connections(void)
+{
+    return g_port.tcp_dropped_connections;
+}
+
+void h_tcp_reset(void)
+{
+    fake_tcp_reset(&g_port);
+}
+
+void h_tcp_unit_id(uint8_t id)
+{
+    g_tcp_unit_id = id;
+}
+
+void h_tcp_chunk(size_t n)
+{
+    g_port.tcp_chunk = n;
+}
+
+void h_clear_stats(void)
+{
+    mb_clear_stats(&g_mb);
+}
+
+h_stats_t h_stats(void)
+{
+    mb_stats_t s;
+    mb_get_stats(&g_mb, &s);
+    h_stats_t h = {s.bus_messages, s.bus_errors, s.exceptions, s.server_messages,
+                   s.no_responses, s.busy,       s.overruns,   s.cancelled,
+                   s.dropped,      s.denied,     s.port_errors};
+    return h;
 }
 
 unsigned h_tcp_responses(void)

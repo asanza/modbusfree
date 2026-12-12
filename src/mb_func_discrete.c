@@ -48,9 +48,11 @@
 #define RSP_VALUES_OFF (MB_PDU_DATA_OFF + 1)
 
 #if MB_FUNC_READ_DISCRETE_INPUTS_ENABLED
-mb_exception_t mb_func_read_discrete_inputs(mb_t *mb, uint8_t *pdu, uint16_t *len)
+mb_exception_t mb_func_read_discrete_inputs(mb_t *mb, const mb_request_t *req, uint8_t *pdu,
+                                            uint16_t *len)
 {
-    if (mb->callbacks == NULL || mb->callbacks->discrete == NULL)
+    /* A read by broadcast has no one to answer to. */
+    if (mb_data_callback(mb, MB_TABLE_DISCRETE) == NULL || req->broadcast)
     {
         return MB_EX_ILLEGAL_FUNCTION;
     }
@@ -69,11 +71,19 @@ mb_exception_t mb_func_read_discrete_inputs(mb_t *mb, uint8_t *pdu, uint16_t *le
         return MB_EX_ILLEGAL_DATA_ADDRESS;
     }
     uint8_t bytes = (uint8_t)((count + 7) / 8);
-    mb_err_t status =
-        mb->callbacks->discrete(mb->user, &pdu[RSP_VALUES_OFF], (uint16_t)(address + 1), count);
-    if (status != MB_OK)
+    mb_request_t access = *req;
+    access.table = MB_TABLE_DISCRETE;
+    access.mode = MB_REG_READ;
+    access.address = (uint16_t)(address + 1);
+    access.count = count;
+    mb_exception_t exception = mb_authorize(mb, &access);
+    if (exception == MB_EX_NONE)
     {
-        return mb_error_to_exception(status);
+        exception = mb_access(mb, &access, &pdu[RSP_VALUES_OFF]);
+    }
+    if (exception != MB_EX_NONE)
+    {
+        return exception;
     }
     pdu[RSP_BYTES_OFF] = bytes;
     *len = (uint16_t)(RSP_VALUES_OFF + bytes);

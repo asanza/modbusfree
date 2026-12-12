@@ -26,10 +26,9 @@ static model_t model;
 static mb_port_ops_t ops; /* modifiable copy */
 static mb_config_t cfg;
 
-static mb_err_t cb_holding(void *user, uint8_t *buf, uint16_t address, uint16_t count,
-                           mb_reg_mode_t mode)
+static mb_err_t cb_holding(void *user, const mb_request_t *req, uint8_t *buf)
 {
-    return (mb_err_t)model_holding(user, buf, address, count, mode == MB_REG_WRITE);
+    return (mb_err_t)model_holding(user, buf, req->address, req->count, req->mode == MB_REG_WRITE);
 }
 
 static const mb_callbacks_t holding_only = {.holding = cb_holding};
@@ -160,8 +159,7 @@ static void test_required_port_functions(void)
 
     size_t tcp_offsets[] = {
         offsetof(mb_port_ops_t, tcp_init),
-        offsetof(mb_port_ops_t, tcp_get_request),
-        offsetof(mb_port_ops_t, tcp_send_response),
+        offsetof(mb_port_ops_t, tcp_send),
     };
     for (size_t i = 0; i < sizeof(tcp_offsets) / sizeof(tcp_offsets[0]); i++)
     {
@@ -315,7 +313,6 @@ static void test_disable_during_transmission(void)
     fake_rx(&port, frame, n);
     TEST_ASSERT_TRUE(fake_timer_fire(&port));
     (void)mb_poll(&mb);
-    (void)mb_poll(&mb);
     (void)mb_port_on_tx_empty(&mb);
     (void)mb_port_on_tx_empty(&mb);
     TEST_ASSERT_TRUE(port.tx_en);
@@ -348,9 +345,7 @@ static void test_event_pending(void)
     TEST_ASSERT_TRUE(fake_timer_fire(&port));
     TEST_ASSERT_TRUE(mb_event_pending(&mb));
     (void)mb_poll(&mb);
-    TEST_ASSERT_TRUE(mb_event_pending(&mb)); /* execute */
-    (void)mb_poll(&mb);
-    TEST_ASSERT_FALSE(mb_event_pending(&mb)); /* transmitting */
+    TEST_ASSERT_FALSE(mb_event_pending(&mb)); /* executed, transmitting */
 }
 
 static void test_critical_sections_are_used(void)
@@ -430,8 +425,9 @@ static void test_slave_id_arguments(void)
     TEST_ASSERT_EQUAL(MB_OK, mb_set_slave_id(&mb, 1, true, NULL, 0));
 }
 
-static mb_exception_t handler_ok(mb_t *m, uint8_t *pdu, uint16_t *len)
+static mb_exception_t handler_ok(mb_t *m, const mb_request_t *req, uint8_t *pdu, uint16_t *len)
 {
+    (void)req;
     (void)m;
     (void)pdu;
     *len = 1;
@@ -472,16 +468,19 @@ static void test_registering_after_a_hole_does_not_duplicate(void)
     TEST_ASSERT_EQUAL_HEX8(0x83, rsp[0]);
 }
 
-static mb_exception_t handler_too_long(mb_t *m, uint8_t *pdu, uint16_t *len)
+static mb_exception_t handler_too_long(mb_t *m, const mb_request_t *req, uint8_t *pdu,
+                                       uint16_t *len)
 {
+    (void)req;
     (void)m;
     (void)pdu;
     *len = MB_PDU_SIZE_MAX + 1;
     return MB_EX_NONE;
 }
 
-static mb_exception_t handler_empty(mb_t *m, uint8_t *pdu, uint16_t *len)
+static mb_exception_t handler_empty(mb_t *m, const mb_request_t *req, uint8_t *pdu, uint16_t *len)
 {
+    (void)req;
     (void)m;
     (void)pdu;
     *len = 0;

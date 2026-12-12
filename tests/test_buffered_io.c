@@ -21,10 +21,9 @@ static fake_port_t port;
 static model_t model;
 static mb_port_ops_t ops;
 
-static mb_err_t cb_holding(void *user, uint8_t *buf, uint16_t address, uint16_t count,
-                           mb_reg_mode_t mode)
+static mb_err_t cb_holding(void *user, const mb_request_t *req, uint8_t *buf)
 {
-    return (mb_err_t)model_holding(user, buf, address, count, mode == MB_REG_WRITE);
+    return (mb_err_t)model_holding(user, buf, req->address, req->count, req->mode == MB_REG_WRITE);
 }
 
 static const mb_callbacks_t callbacks = {.holding = cb_holding};
@@ -134,8 +133,7 @@ static void test_receiver_returns_only_after_the_last_block(void)
     uint8_t frame[64];
     size_t n = read_request(MB_MODE_ASCII, 20, frame);
     fake_rx(&port, frame, n);
-    (void)mb_poll(&mb); /* frame received */
-    (void)mb_poll(&mb); /* execute: first block handed over */
+    (void)mb_poll(&mb); /* frame received, executed, first block handed over */
     TEST_ASSERT_TRUE(port.tx_busy);
     unsigned blocks = 1;
     while (port.tx_busy)
@@ -163,7 +161,6 @@ static void test_rtu_back_to_receiving_after_tx_done(void)
     fake_rx(&port, frame, n);
     TEST_ASSERT_TRUE(fake_timer_fire(&port));
     (void)mb_poll(&mb);
-    (void)mb_poll(&mb);
     TEST_ASSERT_TRUE(port.tx_busy);
     TEST_ASSERT_FALSE(port.rx_en);
     TEST_ASSERT_FALSE(mb_event_pending(&mb));
@@ -181,7 +178,6 @@ static void test_tx_empty_is_ignored_in_buffered_mode(void)
     size_t n = read_request(MB_MODE_RTU, 1, frame);
     fake_rx(&port, frame, n);
     TEST_ASSERT_TRUE(fake_timer_fire(&port));
-    (void)mb_poll(&mb);
     (void)mb_poll(&mb);
     size_t sent = port.txlen;
     TEST_ASSERT_FALSE(mb_port_on_tx_empty(&mb));
@@ -249,7 +245,6 @@ static void test_ascii_send_failure_in_a_later_block(void)
     uint8_t frame[64];
     size_t n = read_request(MB_MODE_ASCII, 50, frame);
     fake_rx(&port, frame, n);
-    (void)mb_poll(&mb);
     (void)mb_poll(&mb);
     TEST_ASSERT_TRUE(port.tx_busy);
     port.tx_busy = false;

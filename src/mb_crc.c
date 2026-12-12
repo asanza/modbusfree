@@ -92,16 +92,31 @@ static const uint8_t crc_table_lo[] = {
 };
 /* clang-format on */
 
+uint16_t mb_crc16_update(uint16_t crc, uint8_t byte)
+{
+    uint8_t crc_hi = (uint8_t)(crc >> 8);
+    uint8_t index = (uint8_t)((crc & 0xFF) ^ byte);
+    uint8_t crc_lo = (uint8_t)(crc_hi ^ crc_table_hi[index]);
+    crc_hi = crc_table_lo[index];
+    return (uint16_t)((unsigned)crc_hi << 8 | crc_lo);
+}
+
 uint16_t mb_crc16(const uint8_t *data, uint16_t len)
 {
-    uint8_t crc_hi = 0xFF;
-    uint8_t crc_lo = 0xFF;
-
+    uint16_t crc = 0xFFFF;
     while (len-- > 0)
     {
-        uint8_t index = (uint8_t)(crc_lo ^ *data++);
-        crc_lo = (uint8_t)(crc_hi ^ crc_table_hi[index]);
-        crc_hi = crc_table_lo[index];
+        crc = mb_crc16_update(crc, *data++);
     }
-    return (uint16_t)((unsigned)crc_hi << 8 | crc_lo);
+    return crc;
+}
+
+uint8_t mb_lrc(const uint8_t *data, uint16_t len)
+{
+    uint8_t sum = 0;
+    while (len-- > 0)
+    {
+        sum = (uint8_t)(sum + *data++);
+    }
+    return (uint8_t)(-sum);
 }

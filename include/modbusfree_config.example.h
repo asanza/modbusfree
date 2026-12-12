@@ -125,6 +125,10 @@
 
 /* ------------------------------- misc ---------------------------------- */
 
+/** Per-instance counters for mb_get_stats() (44 bytes).
+ *                                                  CMake: MODBUSFREE_STATS */
+#define MB_STATS_ENABLED 1
+
 /** Internal consistency checks with assert().      CMake: MODBUSFREE_ASSERT */
 #define MB_ASSERT_ENABLED 1
 

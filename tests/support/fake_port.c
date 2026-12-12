@@ -114,14 +114,7 @@ static void tcp_disable(void *ctx)
     FP(ctx)->tcp_disable_calls++;
 }
 
-static bool tcp_get_request(void *ctx, uint8_t **adu, uint16_t *len)
-{
-    *adu = FP(ctx)->tcp_buf;
-    *len = FP(ctx)->tcp_len;
-    return true;
-}
-
-static bool tcp_send_response(void *ctx, const uint8_t *adu, uint16_t len)
+static bool tcp_send(void *ctx, const uint8_t *adu, uint16_t len)
 {
     fake_port_t *fp = FP(ctx);
     TEST_ASSERT_TRUE(len <= sizeof(fp->tx));
@@ -182,8 +175,7 @@ const mb_port_ops_t fake_ops = {
     .tcp_init = tcp_init,
     .tcp_close = tcp_close,
     .tcp_disable = tcp_disable,
-    .tcp_get_request = tcp_get_request,
-    .tcp_send_response = tcp_send_response,
+    .tcp_send = tcp_send,
     .enter_critical = enter_critical,
     .exit_critical = exit_critical,
 };
@@ -202,8 +194,7 @@ const mb_port_ops_t fake_ops_events = {
     .tcp_init = tcp_init,
     .tcp_close = tcp_close,
     .tcp_disable = tcp_disable,
-    .tcp_get_request = tcp_get_request,
-    .tcp_send_response = tcp_send_response,
+    .tcp_send = tcp_send,
     .event_post = event_post,
     .event_get = event_get,
     .enter_critical = enter_critical,
@@ -223,8 +214,7 @@ const mb_port_ops_t fake_ops_buffered = {
     .tcp_init = tcp_init,
     .tcp_close = tcp_close,
     .tcp_disable = tcp_disable,
-    .tcp_get_request = tcp_get_request,
-    .tcp_send_response = tcp_send_response,
+    .tcp_send = tcp_send,
     .enter_critical = enter_critical,
     .exit_critical = exit_critical,
 };
@@ -241,7 +231,8 @@ void fake_reset(fake_port_t *fp, mb_t *mb, bool port_events)
     fp->mb = mb;
     fp->port_events = port_events;
     fp->buffered = BUFFERED_DEFAULT;
-    fp->rx_chunk = 5; /* splits frames at odd places */
+    fp->rx_chunk = 5;  /* splits frames at odd places */
+    fp->tcp_chunk = 5; /* splits MBAP headers too */
 }
 
 const mb_port_ops_t *fake_ops_for(const fake_port_t *fp)
@@ -326,6 +317,9 @@ int fake_run(fake_port_t *fp)
                 first = st;
             }
             progressed = true;
+            size_t before = fp->tcp_rx_len;
+            fake_tcp_feed(fp);
+            progressed = progressed || fp->tcp_rx_len != before;
         }
         if (fp->buffered)
         {
@@ -352,10 +346,47 @@ int fake_run(fake_port_t *fp)
     return first;
 }
 
+void fake_tcp_feed(fake_port_t *fp)
+{
+    assert_no_critical(fp);
+    while (fp->tcp_rx_len > 0)
+    {
+        size_t n =
+            fp->tcp_chunk != 0 && fp->tcp_chunk < fp->tcp_rx_len ? fp->tcp_chunk : fp->tcp_rx_len;
+        uint16_t taken = 0xFFFF;
+        mb_err_t st = mb_port_on_tcp_data(fp->mb, fp->tcp_rx, (uint16_t)n, &taken);
+        if (st == MB_EIO)
+        {
+            /* Not Modbus TCP: close the connection. */
+            fp->tcp_dropped_connections++;
+            fp->tcp_rx_len = 0;
+            mb_port_on_tcp_reset(fp->mb);
+            return;
+        }
+        if (st != MB_OK)
+        {
+            return;
+        }
+        TEST_ASSERT_TRUE(taken <= n);
+        memmove(fp->tcp_rx, &fp->tcp_rx[taken], fp->tcp_rx_len - taken);
+        fp->tcp_rx_len -= taken;
+        if (taken < n)
+        {
+            return; /* a request waits for its response */
+        }
+    }
+}
+
 void fake_tcp_request(fake_port_t *fp, const uint8_t *adu, size_t len)
 {
-    TEST_ASSERT_TRUE(len <= sizeof(fp->tcp_buf));
-    memcpy(fp->tcp_buf, adu, len);
-    fp->tcp_len = (uint16_t)len;
-    (void)mb_port_post_event(fp->mb, MB_EV_FRAME_RECEIVED);
+    TEST_ASSERT_TRUE(fp->tcp_rx_len + len <= sizeof(fp->tcp_rx));
+    memcpy(&fp->tcp_rx[fp->tcp_rx_len], adu, len);
+    fp->tcp_rx_len += len;
+    fake_tcp_feed(fp);
+}
+
+void fake_tcp_reset(fake_port_t *fp)
+{
+    fp->tcp_rx_len = 0;
+    mb_port_on_tcp_reset(fp->mb);
 }

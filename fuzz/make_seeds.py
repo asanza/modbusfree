@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Writes a seed corpus for fuzz_modbusfree: one valid request per function
-code, in every transport, in byte mode and buffered mode."""
+code, in every transport, in byte mode and buffered mode, plus a few that
+deliver a second request while the first one executes."""
 import os, struct, sys
 
 out = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), "corpus")
@@ -49,9 +50,28 @@ for name, pdu in pdus.items():
         f"rtu_buf_{name}": b"\x04" + ops_serial_rx(rtu, True) + b"\x05",
         f"ascii_{name}": b"\x01" + ops_serial_rx(asc[:255], False) + ops_serial_rx(asc[255:], False) + b"\x05",
         f"ascii_buf_{name}": b"\x05" + ops_serial_rx(asc[:255], True) + ops_serial_rx(asc[255:], True) + b"\x05",
-        f"tcp_{name}": b"\x02" + bytes([4, len(adu) >> 1, len(adu) & 1]) + adu + b"\x05",
+        f"tcp_{name}": b"\x02" + b"".join(bytes([0, len(c)]) + c for c in (adu[:255], adu[255:])) + b"\x05",
     }
     for fname, data in seeds.items():
         with open(os.path.join(out, fname), "wb") as f:
             f.write(data)
+# A second request arrives while the first executes: op 6 arms the next ops
+# to run inside the callback of the poll that op 5 starts.
+read = b"\x03" + be(0, 1)
+def asc(body):
+    return b":" + (body + bytes([lrc(body)])).hex().upper().encode() + b"\r\n"
+for name, mode in (("rtu", 0), ("ascii", 1)):
+    first = bytes([SLAVE]) + pdus["fc06"]
+    second = bytes([SLAVE]) + read
+    if mode == 0:
+        first += crc16(first)
+        second += crc16(second)
+        ops = (bytes([mode, 0, len(first)]) + first + b"\x01" + b"\x06\x02" + b"\x05" +
+               bytes([0, len(second)]) + second + b"\x01" + b"\x05")
+    else:
+        first, second = asc(first), asc(second)
+        ops = (bytes([mode, 0, len(first)]) + first + b"\x06\x01" + b"\x05" +
+               bytes([0, len(second)]) + second + b"\x05")
+    with open(os.path.join(out, f"{name}_busy"), "wb") as f:
+        f.write(ops)
 print(f"wrote {len(os.listdir(out))} seeds to {out}")

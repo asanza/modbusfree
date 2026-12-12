@@ -60,10 +60,25 @@
 #define RSP_BYTES_OFF (MB_PDU_DATA_OFF)
 #define RSP_VALUES_OFF (MB_PDU_DATA_OFF + 1)
 
-#if MB_FUNC_READ_COILS_ENABLED
-mb_exception_t mb_func_read_coils(mb_t *mb, uint8_t *pdu, uint16_t *len)
+#if MB_FUNC_READ_COILS_ENABLED || MB_FUNC_WRITE_COIL_ENABLED || MB_FUNC_WRITE_MULTIPLE_COILS_ENABLED
+static mb_exception_t coils_access(mb_t *mb, const mb_request_t *req, mb_reg_mode_t mode,
+                                   uint16_t address, uint16_t count, uint8_t *buf)
 {
-    if (mb->callbacks == NULL || mb->callbacks->coils == NULL)
+    mb_request_t access = *req;
+    access.table = MB_TABLE_COILS;
+    access.mode = mode;
+    access.address = (uint16_t)(address + 1);
+    access.count = count;
+    mb_exception_t exception = mb_authorize(mb, &access);
+    return exception != MB_EX_NONE ? exception : mb_access(mb, &access, buf);
+}
+#endif
+
+#if MB_FUNC_READ_COILS_ENABLED
+mb_exception_t mb_func_read_coils(mb_t *mb, const mb_request_t *req, uint8_t *pdu, uint16_t *len)
+{
+    /* A read by broadcast has no one to answer to. */
+    if (mb_data_callback(mb, MB_TABLE_COILS) == NULL || req->broadcast)
     {
         return MB_EX_ILLEGAL_FUNCTION;
     }
@@ -82,11 +97,11 @@ mb_exception_t mb_func_read_coils(mb_t *mb, uint8_t *pdu, uint16_t *len)
         return MB_EX_ILLEGAL_DATA_ADDRESS;
     }
     uint8_t bytes = (uint8_t)((count + 7) / 8);
-    mb_err_t status = mb->callbacks->coils(mb->user, &pdu[RSP_VALUES_OFF], (uint16_t)(address + 1),
-                                           count, MB_REG_READ);
-    if (status != MB_OK)
+    mb_exception_t exception =
+        coils_access(mb, req, MB_REG_READ, address, count, &pdu[RSP_VALUES_OFF]);
+    if (exception != MB_EX_NONE)
     {
-        return mb_error_to_exception(status);
+        return exception;
     }
     pdu[RSP_BYTES_OFF] = bytes;
     *len = (uint16_t)(RSP_VALUES_OFF + bytes);
@@ -95,9 +110,9 @@ mb_exception_t mb_func_read_coils(mb_t *mb, uint8_t *pdu, uint16_t *len)
 #endif
 
 #if MB_FUNC_WRITE_COIL_ENABLED
-mb_exception_t mb_func_write_coil(mb_t *mb, uint8_t *pdu, uint16_t *len)
+mb_exception_t mb_func_write_coil(mb_t *mb, const mb_request_t *req, uint8_t *pdu, uint16_t *len)
 {
-    if (mb->callbacks == NULL || mb->callbacks->coils == NULL)
+    if (mb_data_callback(mb, MB_TABLE_COILS) == NULL)
     {
         return MB_EX_ILLEGAL_FUNCTION;
     }
@@ -117,20 +132,20 @@ mb_exception_t mb_func_write_coil(mb_t *mb, uint8_t *pdu, uint16_t *len)
         return MB_EX_ILLEGAL_DATA_ADDRESS;
     }
     uint8_t buf[2] = {(uint8_t)(hi == 0xFF ? 1 : 0), 0};
-    mb_err_t status = mb->callbacks->coils(mb->user, buf, (uint16_t)(address + 1), 1, MB_REG_WRITE);
     /* The response echoes the request. */
-    return mb_error_to_exception(status);
+    return coils_access(mb, req, MB_REG_WRITE, address, 1, buf);
 }
 #endif
 
 #if MB_FUNC_WRITE_MULTIPLE_COILS_ENABLED
-mb_exception_t mb_func_write_multiple_coils(mb_t *mb, uint8_t *pdu, uint16_t *len)
+mb_exception_t mb_func_write_multiple_coils(mb_t *mb, const mb_request_t *req, uint8_t *pdu,
+                                            uint16_t *len)
 {
-    if (mb->callbacks == NULL || mb->callbacks->coils == NULL)
+    if (mb_data_callback(mb, MB_TABLE_COILS) == NULL)
     {
         return MB_EX_ILLEGAL_FUNCTION;
     }
-    if (*len <= MB_PDU_SIZE_MIN + WRITE_SIZE)
+    if (*len < MB_PDU_SIZE_MIN + WRITE_MUL_SIZE_MIN)
     {
         return MB_EX_ILLEGAL_DATA_VALUE;
     }
@@ -147,11 +162,11 @@ mb_exception_t mb_func_write_multiple_coils(mb_t *mb, uint8_t *pdu, uint16_t *le
     {
         return MB_EX_ILLEGAL_DATA_ADDRESS;
     }
-    mb_err_t status = mb->callbacks->coils(mb->user, &pdu[WRITE_MUL_VALUES_OFF],
-                                           (uint16_t)(address + 1), count, MB_REG_WRITE);
-    if (status != MB_OK)
+    mb_exception_t exception =
+        coils_access(mb, req, MB_REG_WRITE, address, count, &pdu[WRITE_MUL_VALUES_OFF]);
+    if (exception != MB_EX_NONE)
     {
-        return mb_error_to_exception(status);
+        return exception;
     }
     /* The response is the function code, address and count of the request. */
     *len = WRITE_MUL_BYTES_OFF;

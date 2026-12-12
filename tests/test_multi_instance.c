@@ -27,16 +27,14 @@ static mb_t mb[N];
 static fake_port_t port[N];
 static model_t models[N];
 
-static mb_err_t cb_holding(void *user, uint8_t *buf, uint16_t address, uint16_t count,
-                           mb_reg_mode_t mode)
+static mb_err_t cb_holding(void *user, const mb_request_t *req, uint8_t *buf)
 {
-    return (mb_err_t)model_holding(user, buf, address, count, mode == MB_REG_WRITE);
+    return (mb_err_t)model_holding(user, buf, req->address, req->count, req->mode == MB_REG_WRITE);
 }
 
-static mb_err_t cb_coils(void *user, uint8_t *buf, uint16_t address, uint16_t count,
-                         mb_reg_mode_t mode)
+static mb_err_t cb_coils(void *user, const mb_request_t *req, uint8_t *buf)
 {
-    return (mb_err_t)model_coils(user, buf, address, count, mode == MB_REG_WRITE);
+    return (mb_err_t)model_coils(user, buf, req->address, req->count, req->mode == MB_REG_WRITE);
 }
 
 static const mb_callbacks_t callbacks = {.holding = cb_holding, .coils = cb_coils};
@@ -201,8 +199,7 @@ static void test_interleaved_poll_between_steps(void)
     size_t n = rtu_frame(1, (const uint8_t[]){0x03, 0, 0, 0, 3}, 5, f);
     fake_rx(&port[0], f, n);
     TEST_ASSERT_TRUE(fake_timer_fire(&port[0]));
-    (void)mb_poll(&mb[0]); /* frame received */
-    (void)mb_poll(&mb[0]); /* execute: transmitter enabled */
+    (void)mb_poll(&mb[0]); /* executed: transmitter enabled */
     TEST_ASSERT_TRUE(port[0].tx_en);
 
     fake_rx(&port[1], f, n);
@@ -218,8 +215,9 @@ static void test_interleaved_poll_between_steps(void)
     TEST_ASSERT_EQUAL_HEX8(0x20, port[1].tx[3]);
 }
 
-static mb_exception_t custom(mb_t *m, uint8_t *pdu, uint16_t *len)
+static mb_exception_t custom(mb_t *m, const mb_request_t *req, uint8_t *pdu, uint16_t *len)
 {
+    (void)req;
     model_t *model = mb_get_user(m);
     pdu[1] = (uint8_t)(model->holding[0] >> 12);
     *len = 2;

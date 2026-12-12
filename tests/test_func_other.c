@@ -97,11 +97,40 @@ static void test_fc20_byte_count_must_be_7(void)
     EXPECT_EXCEPTION(BYTES(0x14, 8, 6, BE(1), BE(2), BE(3)), EX_ILLEGAL_DATA_VALUE);
 }
 
-static void test_fc20_only_one_sub_request_supported(void)
+static void test_fc20_several_sub_requests(void)
 {
-    EXPECT_EXCEPTION(BYTES(0x14, 14, 6, BE(1), BE(2), BE(3), 6, BE(1), BE(2), BE(3)),
-                     EX_ILLEGAL_DATA_VALUE);
+    EXPECT_RSP(
+        BYTES(0x14, 21, 6, BE(1), BE(2), BE(2), 6, BE(3), BE(9), BE(1), 6, BE(2), BE(0), BE(1)),
+        BYTES(0x14, 14, 5, 6, BE(0x1002), BE(0x1003), 3, 6, BE(0x3009), 3, 6, BE(0x2000)));
+    TEST_ASSERT_EQUAL(3, g_model.calls);
     EXPECT_EXCEPTION(BYTES(0x14, 7, 6, BE(1), BE(2)), EX_ILLEGAL_DATA_VALUE);
+}
+
+static void test_fc20_response_must_fit(void)
+{
+    /* Two sub-requests of 123 records: each fits alone, not together. */
+    EXPECT_EXCEPTION(BYTES(0x14, 14, 6, BE(1), BE(0), BE(123), 6, BE(2), BE(0), BE(123)),
+                     EX_ILLEGAL_DATA_VALUE);
+    /* 2 + (2 + 2 * 60) + (2 + 2 * 64) = 254 */
+    EXPECT_EXCEPTION(BYTES(0x14, 14, 6, BE(1), BE(0), BE(60), 6, BE(2), BE(0), BE(64)),
+                     EX_ILLEGAL_DATA_VALUE);
+    uint8_t rsp[300];
+    TEST_ASSERT_EQUAL_INT(
+        252, xfer(BYTES(0x14, 14, 6, BE(1), BE(0), BE(60), 6, BE(2), BE(0), BE(63)), rsp));
+    TEST_ASSERT_EQUAL(2, g_model.calls);
+}
+
+static void test_fc20_file_and_record_ranges(void)
+{
+    /* Files are 1..65535, records 0..9999: checked before the callback. */
+    EXPECT_EXCEPTION(BYTES(FILE_READ(0, 0, 1)), EX_ILLEGAL_DATA_ADDRESS);
+    EXPECT_EXCEPTION(BYTES(FILE_READ(1, 10000, 1)), EX_ILLEGAL_DATA_ADDRESS);
+    EXPECT_EXCEPTION(BYTES(FILE_READ(1, 9999, 2)), EX_ILLEGAL_DATA_ADDRESS);
+    EXPECT_EXCEPTION(BYTES(FILE_READ(1, 0, 0)), EX_ILLEGAL_DATA_VALUE);
+    TEST_ASSERT_EQUAL(0, g_model.calls);
+    /* one bad sub-request stops all of them */
+    EXPECT_EXCEPTION(BYTES(0x14, 14, 6, BE(1), BE(0), BE(1), 6, BE(0), BE(0), BE(1)),
+                     EX_ILLEGAL_DATA_ADDRESS);
     TEST_ASSERT_EQUAL(0, g_model.calls);
 }
 
@@ -115,7 +144,7 @@ static void test_fc20_callback_failure(void)
 {
     g_model.fail_kind = M_CALL_FILE;
     g_model.fail_code = H_EIO;
-    EXPECT_EXCEPTION(BYTES(FILE_READ(0, 0, 1)), EX_SLAVE_DEVICE_FAILURE);
+    EXPECT_EXCEPTION(BYTES(FILE_READ(1, 0, 1)), EX_SLAVE_DEVICE_FAILURE);
 }
 
 static void test_fc20_record_length_overflow_is_rejected(void)
@@ -199,6 +228,34 @@ static void test_fc21_record_length_overflow_is_rejected(void)
     TEST_ASSERT_EQUAL(0, g_model.calls);
 }
 
+static void test_fc21_several_sub_requests(void)
+{
+    EXPECT_RSP(BYTES(0x15, 20, 6, BE(1), BE(3), BE(1), BE(0x1111), 6, BE(2), BE(7), BE(2),
+                     BE(0x2222), BE(0x3333)),
+               BYTES(0x15, 20, 6, BE(1), BE(3), BE(1), BE(0x1111), 6, BE(2), BE(7), BE(2),
+                     BE(0x2222), BE(0x3333)));
+    TEST_ASSERT_EQUAL_HEX16(0x1111, g_model.files[1][3]);
+    TEST_ASSERT_EQUAL_HEX16(0x2222, g_model.files[2][7]);
+    TEST_ASSERT_EQUAL_HEX16(0x3333, g_model.files[2][8]);
+    TEST_ASSERT_EQUAL(2, g_model.calls);
+}
+
+static void test_fc21_nothing_is_written_if_a_sub_request_is_bad(void)
+{
+    /* second sub-request names file 0 */
+    EXPECT_EXCEPTION(
+        BYTES(0x15, 18, 6, BE(1), BE(3), BE(1), BE(0x1111), 6, BE(0), BE(7), BE(1), BE(0x2222)),
+        EX_ILLEGAL_DATA_ADDRESS);
+    /* second sub-request is cut short */
+    EXPECT_EXCEPTION(BYTES(0x15, 16, 6, BE(1), BE(3), BE(1), BE(0x1111), 6, BE(2), BE(7), BE(1)),
+                     EX_ILLEGAL_DATA_VALUE);
+    /* trailing byte after the last sub-request */
+    EXPECT_EXCEPTION(BYTES(0x15, 10, 6, BE(1), BE(3), BE(1), BE(0x1111), 0x00),
+                     EX_ILLEGAL_DATA_VALUE);
+    TEST_ASSERT_EQUAL(0, g_model.calls);
+    TEST_ASSERT_EQUAL_HEX16(0x1003, g_model.files[1][3]);
+}
+
 static void test_fc21_reference_type_must_be_6(void)
 {
     /* Behaviour change: this was a bug in FreeModbus 1.x. */
@@ -217,7 +274,9 @@ int main(void)
         RUN_TEST(test_fc20_read_file_record);
         RUN_TEST(test_fc20_read_123_records_is_the_maximum);
         RUN_TEST(test_fc20_byte_count_must_be_7);
-        RUN_TEST(test_fc20_only_one_sub_request_supported);
+        RUN_TEST(test_fc20_several_sub_requests);
+        RUN_TEST(test_fc20_response_must_fit);
+        RUN_TEST(test_fc20_file_and_record_ranges);
         RUN_TEST(test_fc20_unknown_file_gives_illegal_address);
         RUN_TEST(test_fc20_callback_failure);
         RUN_TEST(test_fc20_record_length_overflow_is_rejected);
@@ -229,6 +288,8 @@ int main(void)
         RUN_TEST(test_fc21_unknown_file_gives_illegal_address);
         RUN_TEST(test_fc21_data_must_match_frame_length);
         RUN_TEST(test_fc21_record_length_overflow_is_rejected);
+        RUN_TEST(test_fc21_several_sub_requests);
+        RUN_TEST(test_fc21_nothing_is_written_if_a_sub_request_is_bad);
         RUN_TEST(test_fc21_reference_type_must_be_6);
     });
     return UNITY_END();

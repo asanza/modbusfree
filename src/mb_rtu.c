@@ -40,9 +40,9 @@
 
 #if MB_RTU_ENABLED
 
-#define RTU_SIZE_MIN 4   /* address + function code + CRC */
+#define SER (mb->io.ser)
+
 #define RTU_SIZE_MAX 256 /* address + 253 byte PDU + CRC */
-#define RTU_SIZE_CRC 2
 #define RTU_ADDR_OFF 0
 #define RTU_PDU_OFF 1
 
@@ -101,9 +101,9 @@ static void rtu_start(mb_t *mb)
     mb_enter_critical(mb);
     /* Wait for t3.5 of silence before accepting a frame, so start-up does
      * not happen in the middle of a frame on the bus. */
-    mb->ser.rx_state = RX_INIT;
-    mb->ser.tx_state = TX_IDLE;
-    mb->ser.rx_hold = MB_HOLD_NONE;
+    SER.rx_state = RX_INIT;
+    SER.tx_state = TX_IDLE;
+    mb_ser_reset(mb);
     mb->port->serial_enable(mb->port_ctx, true, false);
     mb->port->timer_enable(mb->port_ctx);
     mb_exit_critical(mb);
@@ -129,93 +129,59 @@ static void rtu_close(mb_t *mb)
     }
 }
 
-static mb_err_t rtu_receive(mb_t *mb, uint8_t *address, uint8_t **pdu, uint16_t *len)
+static mb_err_t rtu_send(mb_t *mb, uint8_t *pdu, uint16_t len)
 {
     mb_err_t status = MB_OK;
 
-    mb_enter_critical(mb);
-    uint16_t pos = mb->ser.rx_pos;
-    MB_ASSERT(pos <= RTU_SIZE_MAX);
-    if (pos >= RTU_SIZE_MIN && mb_crc16(mb->ser.buf, pos) == 0)
-    {
-        *address = mb->ser.buf[RTU_ADDR_OFF];
-        *len = (uint16_t)(pos - RTU_PDU_OFF - RTU_SIZE_CRC);
-        *pdu = &mb->ser.buf[RTU_PDU_OFF];
-    }
-    else
-    {
-        status = MB_EIO;
-    }
-    mb_exit_critical(mb);
-    return status;
-}
-
-static mb_err_t rtu_send(mb_t *mb, uint8_t address, uint8_t *pdu, uint16_t len)
-{
-    mb_err_t status = MB_OK;
-
-    /* The PDU is in place in the receive buffer, after the address. */
+    /* The PDU is in place in the frame buffer, after the address. */
     (void)pdu;
-    MB_ASSERT(pdu == &mb->ser.buf[RTU_PDU_OFF] && len <= MB_PDU_SIZE_MAX);
+    MB_ASSERT(pdu == &SER.buf[RTU_PDU_OFF] && len <= MB_PDU_SIZE_MAX);
     mb_enter_critical(mb);
-    /* If the master has started talking again we were too slow: drop the
-     * response. Either way the receive buffer is free again. */
-    bool interrupted = mb->ser.rx_hold == MB_HOLD_INTERRUPTED;
-    mb->ser.rx_hold = MB_HOLD_NONE;
-    if (!interrupted && mb->ser.rx_state == RX_IDLE)
+    /* If the master has started talking again we were too slow, and the
+     * response would collide with it or answer the wrong request. */
+    bool send = mb_ser_may_send(mb);
+    if (send)
     {
-        uint8_t *buf = mb->ser.buf;
+        uint8_t *buf = SER.buf;
         uint16_t count = (uint16_t)(len + 1);
-        buf[RTU_ADDR_OFF] = address;
+        buf[RTU_ADDR_OFF] = mb->address;
         uint16_t crc = mb_crc16(buf, count);
         buf[count++] = (uint8_t)(crc & 0xFF);
         buf[count++] = (uint8_t)(crc >> 8);
 
-        mb->ser.tx_state = TX_XMIT;
+        SER.tx_state = TX_XMIT;
         mb->port->serial_enable(mb->port_ctx, false, true);
         if (mb->port->serial_send != NULL)
         {
             /* Buffered: the whole frame at once, done in rtu_on_tx_done. */
-            mb->ser.tx_count = 0;
+            SER.tx_count = 0;
             if (!mb->port->serial_send(mb->port_ctx, buf, count))
             {
-                mb->ser.tx_state = TX_IDLE;
+                SER.tx_state = TX_IDLE;
                 mb->port->serial_enable(mb->port_ctx, true, false);
                 status = MB_EIO;
             }
         }
         else
         {
-            mb->ser.tx_cur = buf;
-            mb->ser.tx_count = count;
+            SER.tx_cur = buf;
+            SER.tx_count = count;
         }
     }
-    else
+    mb_exit_critical(mb);
+    if (!send)
     {
+        MB_COUNT_LOCKED(mb, dropped);
+        MB_COUNT_LOCKED(mb, no_responses);
+        mb_ser_release(mb);
         status = MB_EIO;
     }
-    mb_exit_critical(mb);
     return status;
-}
-
-static void rtu_release(mb_t *mb)
-{
-    mb_enter_critical(mb);
-    mb->ser.rx_hold = MB_HOLD_NONE;
-    mb_exit_critical(mb);
 }
 
 static void rtu_rx_byte(mb_t *mb, uint8_t byte)
 {
-    if (mb->ser.rx_hold != MB_HOLD_NONE)
-    {
-        /* A request waits in the buffer: do not overwrite it. Note that the
-         * master is talking, and drop characters until t3.5 of silence. */
-        mb->ser.rx_hold = MB_HOLD_INTERRUPTED;
-        mb->ser.rx_state = RX_ERROR;
-        return;
-    }
-    switch (mb->ser.rx_state)
+    switch (SER.rx_state)
     {
     case RX_INIT:
     case RX_ERROR:
@@ -223,20 +189,17 @@ static void rtu_rx_byte(mb_t *mb, uint8_t byte)
         break;
 
     case RX_IDLE:
-        mb->ser.rx_pos = 0;
-        mb->ser.buf[mb->ser.rx_pos++] = byte;
-        mb->ser.rx_state = RX_RCV;
+        mb_ser_frame_start(mb);
+        (void)mb_ser_frame_byte(mb, byte, RTU_SIZE_MAX);
+        SER.rx_state = RX_RCV;
         break;
 
     case RX_RCV:
     default:
-        if (mb->ser.rx_pos < RTU_SIZE_MAX)
+        if (!mb_ser_frame_byte(mb, byte, RTU_SIZE_MAX))
         {
-            mb->ser.buf[mb->ser.rx_pos++] = byte;
-        }
-        else
-        {
-            mb->ser.rx_state = RX_ERROR;
+            MB_COUNT(mb, overruns);
+            SER.rx_state = RX_ERROR;
         }
         break;
     }
@@ -246,8 +209,13 @@ static bool rtu_on_timer(mb_t *mb);
 
 static bool rtu_on_rx_bytes(mb_t *mb, const uint8_t *data, uint16_t len, bool end_of_frame)
 {
-    MB_ASSERT(mb->ser.tx_state == TX_IDLE);
-
+    if (SER.tx_state != TX_IDLE)
+    {
+        /* The port delivered characters while we transmit, for example the
+         * echo of an RS-485 transceiver: not a frame, and not ours to keep. */
+        MB_COUNT(mb, port_errors);
+        return false;
+    }
     for (uint16_t i = 0; i < len; i++)
     {
         rtu_rx_byte(mb, data[i]);
@@ -266,9 +234,7 @@ static bool rtu_on_tx_empty(mb_t *mb)
 {
     bool need_poll = false;
 
-    MB_ASSERT(mb->ser.rx_state == RX_IDLE);
-
-    switch (mb->ser.tx_state)
+    switch (SER.tx_state)
     {
     case TX_IDLE:
         /* Nothing to send (or the last character of a frame has left the
@@ -278,11 +244,11 @@ static bool rtu_on_tx_empty(mb_t *mb)
 
     case TX_XMIT:
     default:
-        if (mb->ser.tx_count != 0)
+        if (SER.tx_count != 0)
         {
-            (void)mb->port->serial_put_byte(mb->port_ctx, *mb->ser.tx_cur);
-            mb->ser.tx_cur++;
-            mb->ser.tx_count--;
+            (void)mb->port->serial_put_byte(mb->port_ctx, *SER.tx_cur);
+            SER.tx_cur++;
+            SER.tx_count--;
         }
         else
         {
@@ -291,7 +257,7 @@ static bool rtu_on_tx_empty(mb_t *mb)
             /* Disable the transmitter to prevent another empty interrupt. */
             mb->port->serial_enable(mb->port_ctx, true, false);
 #endif
-            mb->ser.tx_state = TX_IDLE;
+            SER.tx_state = TX_IDLE;
         }
         break;
     }
@@ -300,11 +266,11 @@ static bool rtu_on_tx_empty(mb_t *mb)
 
 static bool rtu_on_tx_done(mb_t *mb)
 {
-    if (mb->ser.tx_state != TX_XMIT)
+    if (SER.tx_state != TX_XMIT)
     {
         return false;
     }
-    mb->ser.tx_state = TX_IDLE;
+    SER.tx_state = TX_IDLE;
     mb->port->serial_enable(mb->port_ctx, true, false);
     return mb_port_post_event(mb, MB_EV_FRAME_SENT);
 }
@@ -313,7 +279,7 @@ static bool rtu_on_timer(mb_t *mb)
 {
     bool need_poll = false;
 
-    switch (mb->ser.rx_state)
+    switch (SER.rx_state)
     {
     case RX_INIT:
         /* Start-up finished. */
@@ -321,19 +287,21 @@ static bool rtu_on_timer(mb_t *mb)
         break;
 
     case RX_RCV:
-        /* t3.5 after the last character: the frame is complete. Hold it
-         * until it has been answered or dropped. */
-        mb->ser.rx_hold = MB_HOLD_REQUEST;
-        need_poll = mb_port_post_event(mb, MB_EV_FRAME_RECEIVED);
+        /* t3.5 after the last character: the frame is complete. */
+        need_poll = mb_ser_frame_end(mb, true);
         break;
 
     case RX_ERROR:
+        /* The end of an oversized frame. */
+        need_poll = mb_ser_frame_end(mb, false);
+        break;
+
     default:
-        /* Oversized frame finished, or a late timer interrupt. */
+        /* A late timer interrupt. */
         break;
     }
     mb->port->timer_disable(mb->port_ctx);
-    mb->ser.rx_state = RX_IDLE;
+    SER.rx_state = RX_IDLE;
     return need_poll;
 }
 
@@ -342,9 +310,9 @@ const mb_transport_t mb_rtu_transport = {
     .start = rtu_start,
     .stop = rtu_stop,
     .close = rtu_close,
-    .receive = rtu_receive,
+    .receive = mb_ser_receive,
     .send = rtu_send,
-    .release = rtu_release,
+    .release = mb_ser_release,
     .on_rx_bytes = rtu_on_rx_bytes,
     .on_tx_empty = rtu_on_tx_empty,
     .on_tx_done = rtu_on_tx_done,

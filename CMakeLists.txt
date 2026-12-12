@@ -55,6 +55,7 @@ option(MODBUSFREE_FUNC_FC21 "FC21 Write File Record" OFF)
 option(MODBUSFREE_FUNC_FC23 "FC23 Read/Write Multiple Registers" ON)
 
 option(MODBUSFREE_ASSERT "Internal consistency checks with assert()" ON)
+option(MODBUSFREE_STATS "Per-instance counters for mb_get_stats()" ON)
 
 # ------------------------------------------------------------ build options --
 
@@ -91,7 +92,7 @@ macro(_modbusfree_bool var)
         set(${var}_01 0)
     endif()
 endmacro()
-foreach(opt RTU ASCII TCP RTU_TX_COMPLETE_EMPTY ASSERT
+foreach(opt RTU ASCII TCP RTU_TX_COMPLETE_EMPTY ASSERT STATS
         FUNC_FC01 FUNC_FC02 FUNC_FC03 FUNC_FC04 FUNC_FC05 FUNC_FC06
         FUNC_FC15 FUNC_FC16 FUNC_FC17 FUNC_FC20 FUNC_FC21 FUNC_FC23)
     _modbusfree_bool(MODBUSFREE_${opt})
@@ -118,7 +119,8 @@ modbusfree_write_config(${MODBUSFREE_GENERATED_INCLUDE_DIR}/modbusfree_config.h 
     MB_FUNC_READ_FILE_ENABLED=${MODBUSFREE_FUNC_FC20_01}
     MB_FUNC_WRITE_FILE_ENABLED=${MODBUSFREE_FUNC_FC21_01}
     MB_FUNC_READWRITE_HOLDING_ENABLED=${MODBUSFREE_FUNC_FC23_01}
-    MB_ASSERT_ENABLED=${MODBUSFREE_ASSERT_01})
+    MB_ASSERT_ENABLED=${MODBUSFREE_ASSERT_01}
+    MB_STATS_ENABLED=${MODBUSFREE_STATS_01})
 
 # ------------------------------------------------------------------ library --
 
@@ -126,6 +128,7 @@ set(MODBUSFREE_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/mb.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/mb_rtu.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/mb_ascii.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/mb_ser.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/mb_tcp.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/mb_crc.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/mb_func_coils.c

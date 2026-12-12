@@ -190,9 +190,8 @@ static void test_transmitter_and_receiver_switching(void)
     TEST_ASSERT_TRUE(h_timer_enabled());
     TEST_ASSERT_TRUE(h_timer_fire());
     TEST_ASSERT_FALSE(h_timer_enabled());
-    TEST_ASSERT_EQUAL(H_OK, h_poll()); /* frame received -> execute */
     TEST_ASSERT_TRUE(h_serial_rx_enabled());
-    TEST_ASSERT_EQUAL(H_OK, h_poll()); /* execute -> start sending */
+    TEST_ASSERT_EQUAL(H_OK, h_poll()); /* received, executed, sending */
     TEST_ASSERT_FALSE(h_serial_rx_enabled());
     TEST_ASSERT_TRUE(h_serial_tx_enabled());
     TEST_ASSERT_EQUAL(H_OK, h_run());
@@ -201,16 +200,19 @@ static void test_transmitter_and_receiver_switching(void)
     TEST_ASSERT_EQUAL(7, h_tx_len());
 }
 
-static void test_response_is_aborted_when_master_sends_again(void)
+static void test_request_is_dropped_when_master_sends_again(void)
 {
+    /* Behaviour change: 1.x executed the request and only dropped the
+     * response, with part of the new frame already in its buffer. */
     send_frame(H_DEFAULT_ADDRESS, read1, sizeof(read1));
     TEST_ASSERT_TRUE(h_timer_fire());
-    TEST_ASSERT_EQUAL(H_OK, h_poll()); /* frame received -> execute */
     static const uint8_t b = 0x0A;
-    h_rx_bytes(&b, 1); /* master starts a new frame */
-    TEST_ASSERT_EQUAL(H_EIO, h_poll());
+    h_rx_bytes(&b, 1); /* master starts a new frame before we polled */
+    TEST_ASSERT_EQUAL(H_OK, h_poll());
     TEST_ASSERT_FALSE(h_serial_tx_enabled());
     TEST_ASSERT_EQUAL(0, h_tx_len());
+    TEST_ASSERT_EQUAL(0, g_model.calls);
+    TEST_ASSERT_EQUAL_UINT32(1, h_stats().cancelled);
 }
 
 static void test_disable_and_enable(void)
@@ -263,7 +265,7 @@ int main(void)
     RUN_TEST(test_frames_without_gap_merge_and_fail_crc);
     RUN_TEST(test_noise_then_request);
     RUN_TEST(test_transmitter_and_receiver_switching);
-    RUN_TEST(test_response_is_aborted_when_master_sends_again);
+    RUN_TEST(test_request_is_dropped_when_master_sends_again);
     RUN_TEST(test_disable_and_enable);
     RUN_TEST(test_close_closes_port);
     RUN_TEST(test_all_valid_slave_addresses);

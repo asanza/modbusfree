@@ -26,6 +26,15 @@ static void enable(void *ctx, bool rx, bool tx)
     (void)rx;
     (void)tx;
 }
+#if MB_SER_BUFFERED_IO
+static bool send(void *ctx, const uint8_t *data, uint16_t len)
+{
+    (void)ctx;
+    (void)data;
+    (void)len;
+    return true;
+}
+#else
 static bool get_byte(void *ctx, uint8_t *b)
 {
     (void)ctx;
@@ -38,6 +47,7 @@ static bool put_byte(void *ctx, uint8_t b)
     (void)b;
     return true;
 }
+#endif
 static bool timer_init(void *ctx, uint16_t t)
 {
     (void)ctx;
@@ -66,12 +76,21 @@ static bool tcp_send(void *ctx, const uint8_t *adu, uint16_t len)
 }
 #endif
 
+static void critical_noop(void *ctx)
+{
+    (void)ctx;
+}
+
 static const mb_port_ops_t ops = {
 #if MB_RTU_ENABLED || MB_ASCII_ENABLED
     .serial_init = ok_init,
     .serial_enable = enable,
+#if MB_SER_BUFFERED_IO
+    .serial_send = send,
+#else
     .serial_get_byte = get_byte,
     .serial_put_byte = put_byte,
+#endif
     .timer_init = timer_init,
     .timer_enable = timer_noop,
     .timer_disable = timer_noop,
@@ -80,10 +99,13 @@ static const mb_port_ops_t ops = {
     .tcp_init = tcp_init,
     .tcp_send = tcp_send,
 #endif
+    .enter_critical = critical_noop,
+    .exit_critical = critical_noop,
 };
 
-/* The port table only holds the functions of the enabled transports. */
-#define SERIAL_OPS 11
+/* The port table only holds the functions of the enabled transports and
+ * serial I/O mode. */
+#define SERIAL_OPS (MB_SER_BUFFERED_IO ? 9 : 10)
 #define TCP_OPS 4
 #define COMMON_OPS 4
 typedef char ops_table_has_only_enabled_transports
@@ -110,7 +132,15 @@ static int check_mode(mb_mode_t mode)
     for (int i = 0; i < 3; i++)
     {
 #if MB_RTU_ENABLED || MB_ASCII_ENABLED
+#if MB_SER_BUFFERED_IO
+        static const uint8_t rx[] = {1, 0x11};
+        (void)mb_port_on_rx_bytes(&mb, rx, sizeof(rx));
+        (void)mb_port_on_rx_frame(&mb, rx, sizeof(rx));
+        (void)mb_port_on_tx_done(&mb);
+#else
         (void)mb_port_on_rx(&mb);
+        (void)mb_port_on_tx_empty(&mb);
+#endif
         (void)mb_port_on_timer(&mb);
 #endif
 #if MB_TCP_ENABLED

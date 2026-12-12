@@ -203,9 +203,13 @@ static void test_interleaved_poll_between_steps(void)
     TEST_ASSERT_TRUE(port[0].tx_en);
 
     fake_rx(&port[1], f, n);
+#if !MB_SER_BUFFERED_IO
     (void)mb_port_on_tx_empty(&mb[0]);
+#endif
     TEST_ASSERT_TRUE(fake_timer_fire(&port[1]));
+#if !MB_SER_BUFFERED_IO
     (void)mb_port_on_tx_empty(&mb[0]);
+#endif
     TEST_ASSERT_EQUAL(MB_OK, fake_run(&port[1]));
     TEST_ASSERT_EQUAL(MB_OK, fake_run(&port[0]));
 
@@ -286,7 +290,11 @@ static void test_disabling_one_instance_leaves_the_others_running(void)
     TEST_ASSERT_FALSE(port[0].timer_en);
     TEST_ASSERT_EQUAL_HEX32(0x2000, read_reg(1, 2, 0, false));
     /* events for a closed instance are ignored */
+#if MB_SER_BUFFERED_IO
+    TEST_ASSERT_FALSE(mb_port_on_rx_bytes(&mb[0], (const uint8_t *)"x", 1));
+#else
     TEST_ASSERT_FALSE(mb_port_on_rx(&mb[0]));
+#endif
     TEST_ASSERT_FALSE(mb_port_on_timer(&mb[0]));
     TEST_ASSERT_EQUAL(MB_EILLSTATE, mb_poll(&mb[0]));
 }

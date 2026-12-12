@@ -77,24 +77,24 @@ enum
 
 #define INVALID_CHAR 0xFF
 
-static uint8_t char_to_bin(uint8_t c)
+static uint_fast8_t char_to_bin(uint_fast8_t c)
 {
     if (c >= '0' && c <= '9')
     {
-        return (uint8_t)(c - '0');
+        return (uint_fast8_t)(c - '0');
     }
     if (c >= 'A' && c <= 'F')
     {
-        return (uint8_t)(c - 'A' + 10);
+        return (uint_fast8_t)(c - 'A' + 10);
     }
     if (c >= 'a' && c <= 'f')
     {
-        return (uint8_t)(c - 'a' + 10);
+        return (uint_fast8_t)(c - 'a' + 10);
     }
     return INVALID_CHAR;
 }
 
-static uint8_t bin_to_char(uint8_t nibble)
+static uint8_t bin_to_char(uint_fast8_t nibble)
 {
     static const char hex[] = "0123456789ABCDEF";
     return (uint8_t)hex[nibble & 0x0F];
@@ -166,7 +166,7 @@ static bool ascii_next_char(mb_t *mb, uint8_t *c)
         }
         else if (SER.nibble == NIBBLE_HIGH)
         {
-            *c = bin_to_char((uint8_t)(*SER.tx_cur >> 4));
+            *c = bin_to_char((uint_fast8_t)(*SER.tx_cur >> 4));
             SER.nibble = NIBBLE_LOW;
         }
         else
@@ -197,11 +197,12 @@ static bool ascii_tx_finished(mb_t *mb)
     return need_poll;
 }
 
-/* Buffered mode: encodes and hands over the next block of the frame, or
- * finishes the frame when everything has been sent. */
+#if MB_SER_BUFFERED_IO
+/* Encodes and hands over the next block of the frame, or finishes the
+ * frame when everything has been sent. */
 static bool ascii_send_chunk(mb_t *mb)
 {
-    uint16_t n = 0;
+    uint_fast16_t n = 0;
     while (n < MB_SER_TX_CHUNK && ascii_next_char(mb, &SER.tx_chunk[n]))
     {
         n++;
@@ -210,7 +211,7 @@ static bool ascii_send_chunk(mb_t *mb)
     {
         return ascii_tx_finished(mb);
     }
-    if (!mb->port->serial_send(mb->port_ctx, SER.tx_chunk, n))
+    if (!mb->port->serial_send(mb->port_ctx, SER.tx_chunk, (uint16_t)n))
     {
         /* Drop the rest of the frame and go back to receiving. */
         SER.tx_state = TX_IDLE;
@@ -218,6 +219,7 @@ static bool ascii_send_chunk(mb_t *mb)
     }
     return false;
 }
+#endif
 
 static mb_err_t ascii_send(mb_t *mb, uint8_t *pdu, uint16_t len)
 {
@@ -233,29 +235,28 @@ static mb_err_t ascii_send(mb_t *mb, uint8_t *pdu, uint16_t len)
     if (send)
     {
         uint8_t *buf = SER.buf;
-        uint16_t count = (uint16_t)(len + 1);
+        uint_fast16_t count = len + 1u;
         buf[ASCII_ADDR_OFF] = mb->address;
         uint8_t sum = mb_lrc(buf, count);
         buf[count++] = sum;
 
         SER.tx_cur = buf;
-        SER.tx_count = count;
+        SER.tx_count = (uint16_t)count;
         SER.tx_state = TX_START;
         mb->port->serial_enable(mb->port_ctx, false, true);
-        if (mb->port->serial_send != NULL)
+#if MB_SER_BUFFERED_IO
+        (void)ascii_send_chunk(mb);
+        if (SER.tx_state == TX_IDLE)
         {
-            (void)ascii_send_chunk(mb);
-            if (SER.tx_state == TX_IDLE)
-            {
-                status = MB_EIO; /* the port could not start the transfer */
-            }
+            status = MB_EIO; /* the port could not start the transfer */
         }
+#endif
     }
     mb_exit_critical(mb);
     if (!send)
     {
-        MB_COUNT_LOCKED(mb, dropped);
-        MB_COUNT_LOCKED(mb, no_responses);
+        MB_COUNT(mb, dropped);
+        MB_COUNT(mb, no_responses);
         mb_ser_release(mb);
         status = MB_EIO;
     }
@@ -277,7 +278,7 @@ static bool ascii_abort_frame(mb_t *mb)
     return mb_ser_frame_end(mb, false);
 }
 
-static bool ascii_rx_byte(mb_t *mb, uint8_t byte)
+static bool ascii_rx_byte(mb_t *mb, uint_fast8_t byte)
 {
     bool need_poll = false;
 
@@ -303,7 +304,7 @@ static bool ascii_rx_byte(mb_t *mb, uint8_t byte)
         }
         else
         {
-            uint8_t value = char_to_bin(byte);
+            uint_fast8_t value = char_to_bin(byte);
             if (value == INVALID_CHAR)
             {
                 /* Drop the frame and wait for the next ':'. */
@@ -317,7 +318,7 @@ static bool ascii_rx_byte(mb_t *mb, uint8_t byte)
             else
             {
                 SER.nibble = NIBBLE_HIGH;
-                if (!mb_ser_frame_byte(mb, (uint8_t)(SER.rx_high | value), ASCII_SIZE_MAX))
+                if (!mb_ser_frame_byte(mb, (uint_fast8_t)(SER.rx_high | value), ASCII_SIZE_MAX))
                 {
                     MB_COUNT(mb, overruns);
                     SER.rx_state = RX_IDLE;
@@ -369,7 +370,7 @@ static bool ascii_on_rx_bytes(mb_t *mb, const uint8_t *data, uint16_t len, bool 
         return false;
     }
 
-    for (uint16_t i = 0; i < len; i++)
+    for (uint_fast16_t i = 0; i < len; i++)
     {
         if (ascii_rx_byte(mb, data[i]))
         {
@@ -388,6 +389,7 @@ static bool ascii_on_rx_bytes(mb_t *mb, const uint8_t *data, uint16_t len, bool 
     return need_poll;
 }
 
+#if !MB_SER_BUFFERED_IO
 static bool ascii_on_tx_empty(mb_t *mb)
 {
     uint8_t c;
@@ -407,6 +409,7 @@ static bool ascii_on_tx_empty(mb_t *mb)
     return false;
 }
 
+#else
 static bool ascii_on_tx_done(mb_t *mb)
 {
     if (SER.tx_state == TX_IDLE)
@@ -415,6 +418,7 @@ static bool ascii_on_tx_done(mb_t *mb)
     }
     return ascii_send_chunk(mb);
 }
+#endif
 
 static bool ascii_on_timer(mb_t *mb)
 {
@@ -437,8 +441,11 @@ const mb_transport_t mb_ascii_transport = {
     .send = ascii_send,
     .release = mb_ser_release,
     .on_rx_bytes = ascii_on_rx_bytes,
-    .on_tx_empty = ascii_on_tx_empty,
-    .on_tx_done = ascii_on_tx_done,
+#if MB_SER_BUFFERED_IO
+    .on_tx = ascii_on_tx_done,
+#else
+    .on_tx = ascii_on_tx_empty,
+#endif
     .on_timer = ascii_on_timer,
 };
 

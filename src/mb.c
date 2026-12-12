@@ -92,11 +92,25 @@ typedef char mb_handler_table_too_small[DEFAULT_HANDLER_COUNT <= MB_FUNC_HANDLER
 
 /* ------------------------------- helpers ------------------------------- */
 
+void mb_enter_critical(mb_t *mb)
+{
+    mb->port->enter_critical(mb->port_ctx);
+}
+
+void mb_exit_critical(mb_t *mb)
+{
+    mb->port->exit_critical(mb->port_ctx);
+}
+
 #if MB_RTU_ENABLED || MB_ASCII_ENABLED
 static bool serial_ops_complete(const mb_port_ops_t *p)
 {
-    return p->serial_init != NULL && p->serial_enable != NULL &&
-           (p->serial_put_byte != NULL || p->serial_send != NULL) && p->timer_init != NULL &&
+#if MB_SER_BUFFERED_IO
+    bool io = p->serial_send != NULL;
+#else
+    bool io = p->serial_get_byte != NULL && p->serial_put_byte != NULL;
+#endif
+    return io && p->serial_init != NULL && p->serial_enable != NULL && p->timer_init != NULL &&
            p->timer_enable != NULL && p->timer_disable != NULL;
 }
 #endif
@@ -176,7 +190,7 @@ mb_exception_t mb_authorize(mb_t *mb, const mb_request_t *req)
     {
         return MB_EX_NONE;
     }
-    MB_COUNT_LOCKED(mb, denied);
+    MB_COUNT(mb, denied);
     return mb_error_to_exception(status);
 }
 
@@ -205,7 +219,8 @@ mb_err_t mb_init(mb_t *mb, const mb_config_t *config)
         return MB_EINVAL;
     }
     const mb_port_ops_t *port = config->port;
-    if ((port->event_post == NULL) != (port->event_get == NULL))
+    if ((port->event_post == NULL) != (port->event_get == NULL) || port->enter_critical == NULL ||
+        port->exit_critical == NULL)
     {
         return MB_EINVAL;
     }
@@ -369,9 +384,9 @@ static mb_err_t process_frame(mb_t *mb)
         return MB_EIO;
     case MB_RX_BUSY:
         /* A request that arrived while another was executing. */
-        MB_COUNT_LOCKED(mb, server_messages);
-        MB_COUNT_LOCKED(mb, exceptions);
-        MB_COUNT_LOCKED(mb, busy);
+        MB_COUNT(mb, server_messages);
+        MB_COUNT(mb, exceptions);
+        MB_COUNT(mb, busy);
         pdu[0] = (uint8_t)(pdu[0] | MB_FUNC_ERROR);
         pdu[1] = (uint8_t)MB_EX_SLAVE_BUSY;
         return respond(mb, pdu, 2);
@@ -393,7 +408,7 @@ static mb_err_t process_frame(mb_t *mb)
         mb->transport->release(mb);
         return MB_OK;
     }
-    MB_COUNT_LOCKED(mb, server_messages);
+    MB_COUNT(mb, server_messages);
 
     mb_exception_t exception = MB_EX_ILLEGAL_FUNCTION;
     mb_handler_t handler = find_handler(mb, req.function_code);
@@ -405,7 +420,7 @@ static mb_err_t process_frame(mb_t *mb)
     /* Broadcasts are executed but never answered. */
     if (req.broadcast)
     {
-        MB_COUNT_LOCKED(mb, no_responses);
+        MB_COUNT(mb, no_responses);
         mb->transport->release(mb);
         return MB_OK;
     }
@@ -420,10 +435,10 @@ static mb_err_t process_frame(mb_t *mb)
         len = 0;
         pdu[len++] = (uint8_t)(req.function_code | MB_FUNC_ERROR);
         pdu[len++] = (uint8_t)exception;
-        MB_COUNT_LOCKED(mb, exceptions);
+        MB_COUNT(mb, exceptions);
         if (exception == MB_EX_SLAVE_BUSY)
         {
-            MB_COUNT_LOCKED(mb, busy);
+            MB_COUNT(mb, busy);
         }
     }
     return respond(mb, pdu, len);
@@ -563,19 +578,7 @@ void mb_clear_stats(mb_t *mb)
 /* ------------------------------ port entry ----------------------------- */
 
 #if MB_RTU_ENABLED || MB_ASCII_ENABLED
-bool mb_port_on_rx(mb_t *mb)
-{
-    if (mb->transport == NULL || mb->transport->on_rx_bytes == NULL ||
-        mb->port->serial_get_byte == NULL)
-    {
-        return false;
-    }
-    uint8_t byte = 0;
-    /* Always read the character, even if it is going to be dropped. */
-    (void)mb->port->serial_get_byte(mb->port_ctx, &byte);
-    return mb->transport->on_rx_bytes(mb, &byte, 1, false);
-}
-
+#if MB_SER_BUFFERED_IO
 bool mb_port_on_rx_bytes(mb_t *mb, const uint8_t *data, uint16_t len)
 {
     if (mb->transport == NULL || mb->transport->on_rx_bytes == NULL || data == NULL || len == 0)
@@ -594,25 +597,36 @@ bool mb_port_on_rx_frame(mb_t *mb, const uint8_t *data, uint16_t len)
     return mb->transport->on_rx_bytes(mb, data, len, true);
 }
 
-bool mb_port_on_tx_empty(mb_t *mb)
-{
-    /* Byte mode only: a port with serial_send reports mb_port_on_tx_done. */
-    if (mb->transport == NULL || mb->transport->on_tx_empty == NULL ||
-        mb->port->serial_send != NULL)
-    {
-        return false;
-    }
-    return mb->transport->on_tx_empty(mb);
-}
-
 bool mb_port_on_tx_done(mb_t *mb)
 {
-    if (mb->transport == NULL || mb->transport->on_tx_done == NULL || mb->port->serial_send == NULL)
+    if (mb->transport == NULL || mb->transport->on_tx == NULL)
     {
         return false;
     }
-    return mb->transport->on_tx_done(mb);
+    return mb->transport->on_tx(mb);
 }
+#else
+bool mb_port_on_rx(mb_t *mb)
+{
+    if (mb->transport == NULL || mb->transport->on_rx_bytes == NULL)
+    {
+        return false;
+    }
+    uint8_t byte = 0;
+    /* Always read the character, even if it is going to be dropped. */
+    (void)mb->port->serial_get_byte(mb->port_ctx, &byte);
+    return mb->transport->on_rx_bytes(mb, &byte, 1, false);
+}
+
+bool mb_port_on_tx_empty(mb_t *mb)
+{
+    if (mb->transport == NULL || mb->transport->on_tx == NULL)
+    {
+        return false;
+    }
+    return mb->transport->on_tx(mb);
+}
+#endif
 
 bool mb_port_on_timer(mb_t *mb)
 {

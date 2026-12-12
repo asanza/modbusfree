@@ -25,12 +25,19 @@ UNRELEASED modbusfree 2.0.0
   - FEATURES (ALL) : One public header, modbusfree.h. All settings are CMake
       options written to a generated modbusfree_config.h; builds without
       CMake copy modbusfree_config.example.h instead.
-  - FEATURES (SER) : Buffered serial I/O for DMA and FIFO UARTs: optional
-      serial_send with mb_port_on_tx_done, and mb_port_on_rx_bytes /
-      mb_port_on_rx_frame to deliver received data in blocks.
+  - FEATURES (SER) : Buffered serial I/O for DMA and FIFO UARTs
+      (MODBUSFREE_SER_BUFFERED_IO): serial_send with mb_port_on_tx_done, and
+      mb_port_on_rx_bytes / mb_port_on_rx_frame to deliver received data in
+      blocks. A build has either this or character I/O (serial_get_byte,
+      serial_put_byte, mb_port_on_rx, mb_port_on_tx_empty), so only one of
+      them is linked.
+  - FEATURES (ALL) : enter_critical and exit_critical are required port
+      functions; a port without interrupts passes functions that do nothing.
   - FEATURES (ALL) : mb_port_ops_t only contains the functions of the
       enabled transports.
   - FEATURES (ALL) : C99, no dynamic allocation, clean with -Wconversion.
+      The function codes of the four data tables share one implementation,
+      for about 6.1 KB of Cortex-M4 code with every transport.
   - FEATURES (ALL) : Callbacks and handlers get an mb_request_t (function
       code, unit, broadcast flag, table, direction, address, count, file).
       An optional authorize() callback is asked about every access before

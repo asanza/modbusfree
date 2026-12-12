@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Writes a seed corpus for fuzz_modbusfree: one valid request per function
-code, in every transport, in byte mode and buffered mode, plus a few that
-deliver a second request while the first one executes."""
+"""Writes a seed corpus for fuzz_modbusfree and fuzz_modbusfree_buffered:
+one valid request per function code, in every transport, delivered as
+characters and as whole frames, plus a few that deliver a second request
+while the first one executes."""
 import os, struct, sys
 
 out = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), "corpus")

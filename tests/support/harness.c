@@ -337,11 +337,9 @@ void h_rx_bytes(const uint8_t *data, size_t len)
 
 void h_rx_bytes_while_disabled(const uint8_t *data, size_t len)
 {
-    if (g_port.buffered)
-    {
-        (void)mb_port_on_rx_bytes(&g_mb, data, (uint16_t)len);
-        return;
-    }
+#if MB_SER_BUFFERED_IO
+    (void)mb_port_on_rx_bytes(&g_mb, data, (uint16_t)len);
+#else
     for (size_t i = 0; i < len; i++)
     {
         g_port.rx_byte = data[i];
@@ -349,6 +347,7 @@ void h_rx_bytes_while_disabled(const uint8_t *data, size_t len)
         (void)mb_port_on_rx(&g_mb);
         g_port.in_rx_isr = false;
     }
+#endif
 }
 
 bool h_timer_fire(void)

@@ -71,12 +71,13 @@ cmake -S . -B build-arm -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi.cmak
       -DMODBUSFREE_CPU_FLAGS="-mcpu=cortex-m4 -mthumb"
 ```
 
-The library compiles to about 4.1 KB (TCP only), 5.3 KB (RTU only) or 7.2 KB
+The library compiles to about 3.4 KB (TCP only), 4.4 KB (RTU only) or 6.1 KB
 (all transports) of Cortex-M4 code at `-Os`. One instance (`sizeof(mb_t)`)
-takes 548 bytes with the default configuration (RTU and ASCII), mostly the
-256-byte frame buffer; 516 bytes without ASCII; 500 bytes in a TCP-only build,
-where the port no longer needs a buffer of its own. The counters take 44 bytes
-and about 300 bytes of code; `MODBUSFREE_STATS=OFF` removes them.
+takes 516 bytes with the default configuration (RTU and ASCII), mostly the
+256-byte frame buffer, and 548 bytes with buffered ASCII transmission; 500
+bytes in a TCP-only build, where the port no longer needs a buffer of its own.
+The counters take 44 bytes and about 300 bytes of code;
+`MODBUSFREE_STATS=OFF` removes them.
 
 ## Configuration
 
@@ -91,7 +92,8 @@ library and the code using it always agree on the layout of `mb_t`.
 | `MODBUSFREE_HANDLERS_MAX` | 16 | Function handler table size per instance (1..127) |
 | `MODBUSFREE_SLAVE_ID_SIZE` | 32 | Report Slave ID buffer per instance (2..251) |
 | `MODBUSFREE_ASCII_TIMEOUT_SEC` | 1 | ASCII character timeout (1..3 s) |
-| `MODBUSFREE_RTU_TX_COMPLETE_EMPTY` | `OFF` | Turn on if your UART interrupt means "transmission complete" rather than "transmit register empty" |
+| `MODBUSFREE_SER_BUFFERED_IO` | `OFF` | Serial I/O in blocks (DMA, FIFOs) instead of one character per interrupt; see [Porting](#porting) |
+| `MODBUSFREE_RTU_TX_COMPLETE_EMPTY` | `OFF` | Character I/O: turn on if your UART interrupt means "transmission complete" rather than "transmit register empty" |
 | `MODBUSFREE_ASSERT` | `ON` | Internal consistency checks with `assert()` |
 | `MODBUSFREE_STATS` | `ON` | Per-instance counters for `mb_get_stats()` |
 | `MODBUSFREE_BUILD_TESTS` | top level, not cross-compiling | Unity tests (fetched on configure) |
@@ -224,15 +226,18 @@ the configuration. The port interface section of
 | Operation | |
 |---|---|
 | `serial_init(ctx, baud, data_bits, parity, stop_bits)` | Configure the UART (8 data bits for RTU, 7 for ASCII) |
-| `serial_enable(ctx, rx, tx)` | Enable or disable the receive and transmit-empty interrupts |
-| `serial_get_byte` / `serial_put_byte` | Read or write the data register (byte mode) |
-| `serial_send(ctx, data, len)` | Optional: buffered transmission, replaces `serial_put_byte` |
+| `serial_enable(ctx, rx, tx)` | Enable or disable the receiver and transmitter (and their interrupts) |
+| `serial_get_byte` / `serial_put_byte` | Read or write the data register (character I/O) |
+| `serial_send(ctx, data, len)` | Start sending a block (`MODBUSFREE_SER_BUFFERED_IO`) |
 | `timer_init(ctx, timeout_50us)` | Prepare a one-shot timer in 50 µs ticks |
 | `timer_enable` / `timer_disable` | Start (or restart) or stop the timer |
 | `serial_close`, `timer_close` | Optional, called by `mb_close()` |
 | `delay_ms` | Optional, needed if `tx_delay_ms` is set |
 
-From your interrupt handlers, call:
+A port moves characters one interrupt at a time (the default), or whole blocks
+with `MODBUSFREE_SER_BUFFERED_IO=ON`. The build supports one of the two, so
+only its code is linked. With character I/O, call from your interrupt
+handlers:
 
 ```c
 void USART1_IRQHandler(void)
@@ -250,8 +255,10 @@ void TIM2_IRQHandler(void)
 Each returns `true` when an event was posted, so an RTOS port can request a
 context switch.
 
-**Buffered serial I/O (DMA, FIFOs):** a port can move whole blocks instead of
-taking one interrupt per character, for either direction or both.
+**Buffered serial I/O (DMA, FIFOs):** with `MODBUSFREE_SER_BUFFERED_IO=ON`
+the port moves whole blocks instead of taking one interrupt per character.
+`serial_get_byte`, `serial_put_byte`, `mb_port_on_rx()` and
+`mb_port_on_tx_empty()` do not exist in this build.
 
 - *Transmit:* provide `serial_send`. The stack hands over an RTU frame in one
   block, and an ASCII frame in blocks of up to `MB_SER_TX_CHUNK` (32)
@@ -259,11 +266,10 @@ taking one interrupt per character, for either direction or both.
   the transmitter, including the last stop bit, so that an RS-485 driver can
   be switched back safely.
 - *Receive:* call `mb_port_on_rx_bytes(mb, data, len)` with whatever has
-  arrived, for example on a FIFO threshold or an idle-line interrupt. It is the
-  same as one `mb_port_on_rx()` per character. If the hardware detects the end
-  of a frame itself (an RTU receiver timeout of 3.5 characters), call
-  `mb_port_on_rx_frame(mb, data, len)` instead, and the frame is processed
-  without waiting for the t3.5 timer.
+  arrived, for example on a FIFO threshold or an idle-line interrupt. If the
+  hardware detects the end of a frame itself (an RTU receiver timeout of 3.5
+  characters), call `mb_port_on_rx_frame(mb, data, len)` instead, and the
+  frame is processed without waiting for the t3.5 timer.
 
 ```c
 void USART1_IRQHandler(void)            /* idle line: DMA has the frame */
@@ -320,8 +326,10 @@ dropped.
 - By default, each instance has a one-slot event store that a main loop polls.
 - With an RTOS, provide `event_post` and `event_get` (for example a queue that
   `event_get` blocks on) and run `mb_poll()` in a task.
-- Provide `enter_critical` and `exit_critical` to mask the instance's
-  interrupts while the stack changes shared state.
+- `enter_critical` and `exit_critical` are required: they mask the
+  instance's interrupts while the stack changes shared state. A port whose
+  `mb_port_on_*()` calls never interrupt the task running `mb_poll()` can
+  pass functions that do nothing.
 
 ## Migrating from FreeModbus 1.x
 
@@ -347,7 +355,8 @@ dropped.
 The tests in [`tests/`](tests) drive the stack through a simulated port, one
 byte at a time.
 - **Three flavours:** each test file is built three times: with the built-in
-  event slot, with a port-provided event queue, and with buffered serial I/O.
+  event slot, with a port-provided event queue, and with buffered serial I/O
+  (a stack built with `MB_SER_BUFFERED_IO`).
 - **Reduced configurations:** the `config_*` checks build the stack with
   single transports, no functions, small tables and so on. One of them builds
   from the example config, the way a non-CMake project does.
@@ -365,8 +374,9 @@ network and deciding what may be written is up to the product.
 [SECURITY-REQUIREMENTS.md](SECURITY-REQUIREMENTS.md) has the threat model,
 the requirements the stack meets and the tests that check them, and the
 things a product that uses the stack must do (read the IA-xx items before
-writing a port or callbacks). [`fuzz/`](fuzz) has a libFuzzer target that
-runs on every pull request. To report a vulnerability, see
+writing a port or callbacks). [`fuzz/`](fuzz) has a libFuzzer target, built
+once for character and once for buffered serial I/O, that runs on every pull
+request. To report a vulnerability, see
 [SECURITY.md](SECURITY.md).
 
 ## Releasing

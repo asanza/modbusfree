@@ -169,24 +169,21 @@ static void test_required_port_functions(void)
     }
 }
 
-static void test_transmit_function_required(void)
+static void test_serial_io_functions_are_required(void)
 {
-    /* serial_put_byte or serial_send, at least one of them */
-    ops = fake_ops;
+#if MB_SER_BUFFERED_IO
+    ops.serial_send = NULL;
+    TEST_ASSERT_EQUAL(MB_EINVAL, mb_init(&mb, &cfg));
+#else
+    ops.serial_get_byte = NULL;
+    TEST_ASSERT_EQUAL(MB_EINVAL, mb_init(&mb, &cfg));
+    ops = *fake_ops_for(&port);
     ops.serial_put_byte = NULL;
     TEST_ASSERT_EQUAL(MB_EINVAL, mb_init(&mb, &cfg));
-    ops.serial_send = fake_ops_buffered.serial_send;
+#endif
+    /* TCP does not need them */
+    cfg.mode = MB_MODE_TCP;
     TEST_ASSERT_EQUAL(MB_OK, mb_init(&mb, &cfg));
-    ops = fake_ops_buffered;
-    ops.serial_put_byte = fake_ops.serial_put_byte;
-    TEST_ASSERT_EQUAL(MB_OK, mb_init(&mb, &cfg));
-
-    /* serial_get_byte is only needed by mb_port_on_rx */
-    ops = fake_ops;
-    ops.serial_get_byte = NULL;
-    TEST_ASSERT_EQUAL(MB_OK, mb_init(&mb, &cfg));
-    TEST_ASSERT_EQUAL(MB_OK, mb_enable(&mb));
-    TEST_ASSERT_FALSE(mb_port_on_rx(&mb));
 }
 
 static void test_optional_port_functions(void)
@@ -194,13 +191,28 @@ static void test_optional_port_functions(void)
     ops.serial_close = NULL;
     ops.timer_close = NULL;
     ops.delay_ms = NULL;
-    ops.enter_critical = NULL;
-    ops.exit_critical = NULL;
     start();
     uint8_t rsp[300];
     TEST_ASSERT_EQUAL_INT(4, rtu_xfer(1, (const uint8_t[]){0x03, 0, 0, 0, 1}, 5, rsp));
     TEST_ASSERT_EQUAL(MB_OK, mb_disable(&mb));
     TEST_ASSERT_EQUAL(MB_OK, mb_close(&mb));
+}
+
+static void test_critical_section_functions_are_required(void)
+{
+    for (int mode = MB_MODE_RTU; mode <= MB_MODE_TCP; mode++)
+    {
+        cfg.mode = (mb_mode_t)mode;
+        ops = *fake_ops_for(&port);
+        ops.enter_critical = NULL;
+        TEST_ASSERT_EQUAL(MB_EINVAL, mb_init(&mb, &cfg));
+        ops = *fake_ops_for(&port);
+        ops.exit_critical = NULL;
+        TEST_ASSERT_EQUAL(MB_EINVAL, mb_init(&mb, &cfg));
+        ops = *fake_ops_for(&port);
+        TEST_ASSERT_EQUAL(MB_OK, mb_init(&mb, &cfg));
+        TEST_ASSERT_EQUAL(MB_OK, mb_close(&mb));
+    }
 }
 
 static void test_event_functions_come_in_pairs(void)
@@ -286,8 +298,14 @@ static void test_zeroed_instance_is_not_initialised(void)
     TEST_ASSERT_EQUAL(MB_EILLSTATE, mb_close(&mb));
     TEST_ASSERT_EQUAL(MB_EILLSTATE, mb_poll(&mb));
     /* an early interrupt must not crash */
+#if MB_SER_BUFFERED_IO
+    TEST_ASSERT_FALSE(mb_port_on_rx_bytes(&mb, (const uint8_t *)"x", 1));
+    TEST_ASSERT_FALSE(mb_port_on_rx_frame(&mb, (const uint8_t *)"x", 1));
+    TEST_ASSERT_FALSE(mb_port_on_tx_done(&mb));
+#else
     TEST_ASSERT_FALSE(mb_port_on_rx(&mb));
     TEST_ASSERT_FALSE(mb_port_on_tx_empty(&mb));
+#endif
     TEST_ASSERT_FALSE(mb_port_on_timer(&mb));
     TEST_ASSERT_FALSE(mb_port_post_event(&mb, MB_EV_READY));
 }
@@ -313,8 +331,10 @@ static void test_disable_during_transmission(void)
     fake_rx(&port, frame, n);
     TEST_ASSERT_TRUE(fake_timer_fire(&port));
     (void)mb_poll(&mb);
+#if !MB_SER_BUFFERED_IO
     (void)mb_port_on_tx_empty(&mb);
     (void)mb_port_on_tx_empty(&mb);
+#endif
     TEST_ASSERT_TRUE(port.tx_en);
     TEST_ASSERT_EQUAL(MB_OK, mb_disable(&mb));
     TEST_ASSERT_FALSE(port.tx_en);
@@ -512,7 +532,7 @@ int main(void)
     RUN_TEST(test_serial_parameters_are_checked);
     RUN_TEST(test_stop_bits_default_to_one);
     RUN_TEST(test_required_port_functions);
-    RUN_TEST(test_transmit_function_required);
+    RUN_TEST(test_serial_io_functions_are_required);
     RUN_TEST(test_optional_port_functions);
     RUN_TEST(test_event_functions_come_in_pairs);
     RUN_TEST(test_tx_delay_requires_delay_function);
@@ -526,6 +546,7 @@ int main(void)
     RUN_TEST(test_disable_during_transmission);
     RUN_TEST(test_event_pending);
     RUN_TEST(test_critical_sections_are_used);
+    RUN_TEST(test_critical_section_functions_are_required);
     RUN_TEST(test_tx_delay);
     RUN_TEST(test_tx_delay_in_ascii_and_rtu);
     RUN_TEST(test_missing_callbacks_give_illegal_function);

@@ -41,31 +41,24 @@
 
 #if MB_FUNC_OTHER_REP_SLAVEID_ENABLED
 
-mb_err_t mb_set_slave_id(mb_t *mb, uint8_t slave_id, bool is_running, const uint8_t *additional,
-                         uint16_t additional_len)
+/* Response: fc, bytes(1), slave id, run indicator, additional data */
+#define RSP_DATA_MAX (MB_PDU_SIZE_MAX - 2)
+
+mb_err_t mb_set_slave_id(mb_t *mb, const uint8_t *data, uint8_t len)
 {
-    if (mb == NULL || (additional == NULL && additional_len > 0))
+    if (mb == NULL || mb->port == NULL || data == NULL || len < 2)
     {
         return MB_EINVAL;
     }
-    /* slave id and run indicator come first */
-    if ((uint32_t)additional_len + 2 > MB_FUNC_OTHER_REP_SLAVEID_BUF)
+    if (len > RSP_DATA_MAX)
     {
         return MB_ENORES;
     }
-    uint16_t len = 0;
-    mb->slave_id[len++] = slave_id;
-    mb->slave_id[len++] = (uint8_t)(is_running ? 0xFF : 0x00);
-    if (additional_len > 0)
-    {
-        memcpy(&mb->slave_id[len], additional, additional_len);
-        len = (uint16_t)(len + additional_len);
-    }
+    mb->slave_id = data;
     mb->slave_id_len = len;
     return MB_OK;
 }
 
-/* Response: fc, bytes(1), slave id, run indicator, additional data */
 mb_exception_t mb_func_report_slave_id(mb_t *mb, const mb_request_t *req, uint8_t *pdu,
                                        uint16_t *len)
 {
@@ -73,7 +66,7 @@ mb_exception_t mb_func_report_slave_id(mb_t *mb, const mb_request_t *req, uint8_
     {
         return MB_EX_ILLEGAL_FUNCTION; /* a read by broadcast has no one to answer to */
     }
-    pdu[MB_PDU_DATA_OFF] = (uint8_t)mb->slave_id_len;
+    pdu[MB_PDU_DATA_OFF] = mb->slave_id_len;
     memcpy(&pdu[MB_PDU_DATA_OFF + 1], mb->slave_id, mb->slave_id_len);
     *len = (uint16_t)(MB_PDU_DATA_OFF + 1 + mb->slave_id_len);
     return MB_EX_NONE;
@@ -81,14 +74,11 @@ mb_exception_t mb_func_report_slave_id(mb_t *mb, const mb_request_t *req, uint8_
 
 #else
 
-mb_err_t mb_set_slave_id(mb_t *mb, uint8_t slave_id, bool is_running, const uint8_t *additional,
-                         uint16_t additional_len)
+mb_err_t mb_set_slave_id(mb_t *mb, const uint8_t *data, uint8_t len)
 {
     (void)mb;
-    (void)slave_id;
-    (void)is_running;
-    (void)additional;
-    (void)additional_len;
+    (void)data;
+    (void)len;
     return MB_EINVAL;
 }
 

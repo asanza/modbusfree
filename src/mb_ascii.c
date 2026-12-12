@@ -45,13 +45,12 @@
 #define ASCII_START ':'
 #define ASCII_CR '\r'
 #define ASCII_LF '\n'
-#define ASCII_SIZE_MAX (1 + MB_PDU_SIZE_MAX + 1) /* address + PDU + LRC */
+/* Largest frame of the protocol: address + 253 byte PDU + LRC. A longer
+ * one is an overrun; a shorter one that does not fit the buffer is
+ * answered with exception 03 (mb_ser.c). */
+#define ASCII_SIZE_MAX (1 + MB_PDU_SIZE_PROTOCOL_MAX + 1)
 #define ASCII_ADDR_OFF 0
 #define ASCII_PDU_OFF 1
-
-#if ASCII_SIZE_MAX + 1 > MB_SER_BUF_SIZE
-#error "serial buffer too small for ASCII"
-#endif
 
 enum
 {
@@ -319,7 +318,7 @@ static bool ascii_rx_byte(mb_t *mb, uint8_t byte)
                 SER.nibble = NIBBLE_HIGH;
                 if (!mb_ser_frame_byte(mb, (uint8_t)(SER.rx_high | value), ASCII_SIZE_MAX))
                 {
-                    MB_COUNT(mb, overruns);
+                    /* counted as an overrun */
                     SER.rx_state = RX_IDLE;
                     need_poll = mb_ser_frame_end(mb, false);
                 }

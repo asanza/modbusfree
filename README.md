@@ -71,12 +71,18 @@ cmake -S . -B build-arm -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi.cmak
       -DMODBUSFREE_CPU_FLAGS="-mcpu=cortex-m4 -mthumb"
 ```
 
-The library compiles to about 4.1 KB (TCP only), 5.3 KB (RTU only) or 7.2 KB
-(all transports) of Cortex-M4 code at `-Os`. One instance (`sizeof(mb_t)`)
-takes 548 bytes with the default configuration (RTU and ASCII), mostly the
-256-byte frame buffer; 516 bytes without ASCII; 500 bytes in a TCP-only build,
-where the port no longer needs a buffer of its own. The counters take 44 bytes
-and about 300 bytes of code; `MODBUSFREE_STATS=OFF` removes them.
+The library compiles to about 4.2 KB (TCP only), 5.4 KB (RTU only) or 7.4 KB
+(all transports) of Cortex-M4 code at `-Os`. The library has no globals: its
+RAM is one `mb_t` per instance, 388 bytes with the default configuration (RTU
+and ASCII), mostly the 256-byte frame buffer; 356 bytes without ASCII; 340
+bytes in a TCP-only build, where the port no longer needs a buffer of its own.
+The built-in handlers live in flash. The counters take 22 bytes and about 300
+bytes of code; `MODBUSFREE_STATS=OFF` removes them.
+
+For a small data model, `MODBUSFREE_PDU_SIZE_MAX` shrinks the frame buffer:
+an RTU-only instance with a 64-byte PDU, no custom handlers and no counters
+takes 128 bytes. Reads whose response would not fit, and requests too long for
+the buffer, are then answered with exception 03 (illegal data value).
 
 ## Configuration
 
@@ -88,8 +94,9 @@ library and the code using it always agree on the layout of `mb_t`.
 |---|---|---|
 | `MODBUSFREE_RTU`, `MODBUSFREE_ASCII`, `MODBUSFREE_TCP` | `ON`, `ON`, `OFF` | Transports |
 | `MODBUSFREE_FUNC_FC01` … `MODBUSFREE_FUNC_FC23` | `ON` (FC20 and FC21 `OFF`) | Built-in function codes 01, 02, 03, 04, 05, 06, 15, 16, 17, 20, 21, 23 |
-| `MODBUSFREE_HANDLERS_MAX` | 16 | Function handler table size per instance (1..127) |
-| `MODBUSFREE_SLAVE_ID_SIZE` | 32 | Report Slave ID buffer per instance (2..251) |
+| `MODBUSFREE_PDU_SIZE_MAX` | 253 | Largest PDU accepted and sent (12..253); the frame buffer is this plus 3 (serial) or 7 (TCP) bytes |
+| `MODBUSFREE_HANDLERS_MAX` | 4 | Custom handlers per instance (0..127); the built-in ones need no slot |
+| `MODBUSFREE_ASCII_TX_CHUNK` | 32 | Largest block passed to `serial_send()` in ASCII mode (1..513) |
 | `MODBUSFREE_ASCII_TIMEOUT_SEC` | 1 | ASCII character timeout (1..3 s) |
 | `MODBUSFREE_RTU_TX_COMPLETE_EMPTY` | `OFF` | Turn on if your UART interrupt means "transmission complete" rather than "transmit register empty" |
 | `MODBUSFREE_ASSERT` | `ON` | Internal consistency checks with `assert()` |
@@ -201,14 +208,18 @@ Other API calls:
 - `mb_register_handler(mb, fc, handler)` adds or replaces a function code
   handler on one instance, and `NULL` removes it. Handlers get the request
   (`mb_request_t`) and the PDU. The built-in handlers (`mb_func_*`) are
-  public, so you can wrap them. `authorize()` does not cover custom handlers.
+  public, so you can wrap them. Each custom handler, including one that
+  replaces a built-in, takes one of `MODBUSFREE_HANDLERS_MAX` slots; removing
+  or restoring a built-in takes none. `authorize()` does not cover custom
+  handlers.
 - `mb_get_stats(mb, &stats)` and `mb_clear_stats(mb)` read and reset the
   counters: frames seen, checksum errors, exceptions sent, requests for this
   server, requests without a response, busy replies, overruns, requests
   cancelled because the master moved on, dropped responses, refused accesses,
   and port contract violations.
-- `mb_set_slave_id(mb, id, running, data, len)` sets the Report Slave ID (FC17)
-  answer.
+- `mb_set_slave_id(mb, data, len)` sets the Report Slave ID (FC17) answer:
+  slave id, run indicator and additional data. The stack keeps a reference,
+  so `data` must stay valid; update it in place to change the run indicator.
 - `mb_disable()` and `mb_close()` stop the instance and release the port.
 - `mb_event_pending()` tells a bare-metal main loop whether it may sleep.
 
@@ -254,8 +265,8 @@ context switch.
 taking one interrupt per character, for either direction or both.
 
 - *Transmit:* provide `serial_send`. The stack hands over an RTU frame in one
-  block, and an ASCII frame in blocks of up to `MB_SER_TX_CHUNK` (32)
-  characters. Call `mb_port_on_tx_done(mb)` when a block has completely left
+  block, and an ASCII frame in blocks of up to `MB_SER_TX_CHUNK` characters
+  (`MODBUSFREE_ASCII_TX_CHUNK`, 32 by default). Call `mb_port_on_tx_done(mb)` when a block has completely left
   the transmitter, including the last stop bit, so that an RS-485 driver can
   be switched back safely.
 - *Receive:* call `mb_port_on_rx_bytes(mb, data, len)` with whatever has

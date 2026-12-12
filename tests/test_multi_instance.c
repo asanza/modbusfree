@@ -253,8 +253,10 @@ static void test_slave_ids_are_per_instance(void)
 {
     start(0, MB_MODE_RTU, 1);
     start(1, MB_MODE_ASCII, 1);
-    TEST_ASSERT_EQUAL(MB_OK, mb_set_slave_id(&mb[0], 0x10, true, (const uint8_t *)"A", 1));
-    TEST_ASSERT_EQUAL(MB_OK, mb_set_slave_id(&mb[1], 0x20, false, NULL, 0));
+    static const uint8_t id0[] = {0x10, 0xFF, 'A'};
+    static const uint8_t id1[] = {0x20, 0x00};
+    TEST_ASSERT_EQUAL(MB_OK, mb_set_slave_id(&mb[0], id0, sizeof(id0)));
+    TEST_ASSERT_EQUAL(MB_OK, mb_set_slave_id(&mb[1], id1, sizeof(id1)));
 
     uint8_t f[32];
     size_t n = rtu_frame(1, (const uint8_t[]){0x11}, 1, f);

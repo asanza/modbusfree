@@ -637,8 +637,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         .tcp_unit_id = (data[0] & 0x10) != 0 ? 1 : 0,
     };
     CHECK(mb_init(fz->mb, &cfg) == MB_OK);
-    static const uint8_t id_data[MB_FUNC_OTHER_REP_SLAVEID_BUF - 2] = {0};
-    CHECK(mb_set_slave_id(fz->mb, 0x42, true, id_data, sizeof(id_data)) == MB_OK);
+    /* The longest Report Slave ID response: slave id, run indicator, data. */
+    static const uint8_t id_data[MB_PDU_SIZE_MAX - 2] = {0x42, 0xFF};
+    CHECK(mb_set_slave_id(fz->mb, id_data, sizeof(id_data)) == MB_OK);
     CHECK(mb_enable(fz->mb) == MB_OK);
     timer(fz); /* RTU: finish start-up */
     run(fz);

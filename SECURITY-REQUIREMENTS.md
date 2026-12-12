@@ -62,12 +62,20 @@ decoded bytes and TCP ADUs of 8 to 260 bytes. It drops anything else without
 a response and without writing past the frame buffer. Threats T1 and T2,
 IEC 62443-4-2 CR 3.5.
 
+With `MODBUSFREE_PDU_SIZE_MAX` below 253, the frame buffer is smaller. A
+frame within the limits above that does not fit it is not stored: it is
+followed to its end, and a serial frame is checked with a running CRC or
+LRC. If it is a valid request for this server, it is answered with exception
+03 without being executed; otherwise it is dropped. Reads whose response
+would not fit are answered with exception 03 before any data is accessed.
+
 Met. Checked by these tests:
 
 - `tests/test_rtu.c` → test_frame_shorter_than_4_bytes_is_dropped, test_256_byte_frame_is_accepted, test_257_byte_frame_is_dropped
 - `tests/test_ascii.c` → test_frame_shorter_than_3_bytes_is_dropped, test_maximum_frame_is_accepted, test_oversized_frame_is_dropped
 - `tests/test_buffered_io.c` → test_rtu_oversized_frame
 - `tests/test_tcp.c` → test_adu_without_function_code_closes_the_connection, test_oversized_length_closes_the_connection, test_maximum_pdu
+- `tests/small/test_small_pdu.c` → test_write_too_long_is_answered_without_executing, test_longest_modbus_request_is_answered, test_too_long_with_a_bad_checksum_is_dropped, test_longer_than_modbus_is_one_overrun, test_register_reads_are_limited_by_the_pdu, test_bit_reads_are_limited_by_the_pdu
 - `fuzz/fuzz_modbusfree.c` (AddressSanitizer, buffer checks in the callbacks)
 
 ### SR-02 Checksum and address before anything else
@@ -86,7 +94,7 @@ Met. Checked by these tests:
 ### SR-03 TCP framing in the stack
 
 The port hands the stack the raw TCP stream. The stack keeps the ADU in its
-own 260-byte buffer and checks each MBAP header (protocol identifier 0,
+own buffer (260 bytes, or `MODBUSFREE_PDU_SIZE_MAX` + 7) and checks each MBAP header (protocol identifier 0,
 length 2 to 254) before it takes the rest of the ADU. A bad header makes it
 return `MB_EIO`, and the port closes the connection, because a TCP stream
 cannot be resynchronised. The port never needs a buffer of its own, so the

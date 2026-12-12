@@ -41,7 +41,7 @@
 #define READ_ADDR_OFF (MB_PDU_DATA_OFF + 0)
 #define READ_COUNT_OFF (MB_PDU_DATA_OFF + 2)
 #define READ_SIZE 4
-#define READ_COUNT_MAX 0x007D
+#define READ_COUNT_MAX MB_READ_REGS_MAX
 
 /* FC06 Write Single Register: fc, address(2), value(2) */
 #define WRITE_ADDR_OFF (MB_PDU_DATA_OFF + 0)
@@ -65,7 +65,7 @@
 #define RW_BYTES_OFF (MB_PDU_DATA_OFF + 8)
 #define RW_WRITE_VALUES_OFF (MB_PDU_DATA_OFF + 9)
 #define RW_SIZE_MIN 9
-#define RW_READ_COUNT_MAX 0x007D
+#define RW_READ_COUNT_MAX MB_READ_REGS_MAX
 #define RW_WRITE_COUNT_MAX 0x0079
 
 /* Response of the read functions: fc, bytes(1), values */

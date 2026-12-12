@@ -38,8 +38,9 @@ set(MODBUSFREE_ASCII_TIMEOUT_SEC 1 CACHE STRING "Modbus ASCII character timeout 
 option(MODBUSFREE_RTU_TX_COMPLETE_EMPTY
     "RTU: the port's transmitter interrupt means 'transmission complete'" OFF)
 
-set(MODBUSFREE_HANDLERS_MAX 16 CACHE STRING "Function handler table size per instance (1..127)")
-set(MODBUSFREE_SLAVE_ID_SIZE 32 CACHE STRING "Report Slave ID buffer per instance (2..251)")
+set(MODBUSFREE_ASCII_TX_CHUNK 32 CACHE STRING "Largest block passed to serial_send() in ASCII mode (1..513)")
+set(MODBUSFREE_PDU_SIZE_MAX 253 CACHE STRING "Largest PDU accepted and sent (12..253)")
+set(MODBUSFREE_HANDLERS_MAX 4 CACHE STRING "Custom function handlers per instance (0..127)")
 
 option(MODBUSFREE_FUNC_FC01 "FC01 Read Coils" ON)
 option(MODBUSFREE_FUNC_FC02 "FC02 Read Discrete Inputs" ON)
@@ -80,8 +81,9 @@ function(_modbusfree_check_range name min max)
     endif()
 endfunction()
 _modbusfree_check_range(MODBUSFREE_ASCII_TIMEOUT_SEC 1 3)
-_modbusfree_check_range(MODBUSFREE_HANDLERS_MAX 1 127)
-_modbusfree_check_range(MODBUSFREE_SLAVE_ID_SIZE 2 251)
+_modbusfree_check_range(MODBUSFREE_ASCII_TX_CHUNK 1 513)
+_modbusfree_check_range(MODBUSFREE_PDU_SIZE_MAX 12 253)
+_modbusfree_check_range(MODBUSFREE_HANDLERS_MAX 0 127)
 
 # ------------------------------------------------------------ config header --
 
@@ -105,8 +107,9 @@ modbusfree_write_config(${MODBUSFREE_GENERATED_INCLUDE_DIR}/modbusfree_config.h 
     MB_TCP_ENABLED=${MODBUSFREE_TCP_01}
     MB_ASCII_TIMEOUT_SEC=${MODBUSFREE_ASCII_TIMEOUT_SEC}
     MB_RTU_TX_COMPLETE_EMPTY=${MODBUSFREE_RTU_TX_COMPLETE_EMPTY_01}
+    MB_SER_TX_CHUNK=${MODBUSFREE_ASCII_TX_CHUNK}
+    MB_PDU_SIZE_MAX=${MODBUSFREE_PDU_SIZE_MAX}
     MB_FUNC_HANDLERS_MAX=${MODBUSFREE_HANDLERS_MAX}
-    MB_FUNC_OTHER_REP_SLAVEID_BUF=${MODBUSFREE_SLAVE_ID_SIZE}
     MB_FUNC_READ_COILS_ENABLED=${MODBUSFREE_FUNC_FC01_01}
     MB_FUNC_READ_DISCRETE_INPUTS_ENABLED=${MODBUSFREE_FUNC_FC02_01}
     MB_FUNC_READ_HOLDING_ENABLED=${MODBUSFREE_FUNC_FC03_01}

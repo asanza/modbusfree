@@ -127,7 +127,8 @@ static int check_mode(mb_mode_t mode)
     mb_stats_t stats;
     mb_get_stats(&mb, &stats);
     mb_clear_stats(&mb);
-    (void)mb_set_slave_id(&mb, 1, true, NULL, 0);
+    static const uint8_t id[] = {1, 0xFF};
+    (void)mb_set_slave_id(&mb, id, sizeof(id));
     if (mb_disable(&mb) != MB_OK || mb_close(&mb) != MB_OK)
     {
         return 1;

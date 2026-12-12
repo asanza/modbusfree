@@ -41,7 +41,7 @@
 #define READ_ADDR_OFF (MB_PDU_DATA_OFF)
 #define READ_COUNT_OFF (MB_PDU_DATA_OFF + 2)
 #define READ_SIZE 4
-#define READ_COUNT_MAX 0x07D0
+#define READ_COUNT_MAX MB_READ_BITS_MAX
 
 /* FC05 Write Single Coil: fc, address(2), value(2) = 0xFF00 or 0x0000 */
 #define WRITE_ADDR_OFF (MB_PDU_DATA_OFF)

@@ -98,7 +98,7 @@ static void test_null_arguments(void)
     TEST_ASSERT_EQUAL(MB_EILLSTATE, mb_close(NULL));
     TEST_ASSERT_EQUAL(MB_EILLSTATE, mb_poll(NULL));
     TEST_ASSERT_EQUAL(MB_EINVAL, mb_register_handler(NULL, 0x41, NULL));
-    TEST_ASSERT_EQUAL(MB_EINVAL, mb_set_slave_id(NULL, 1, true, NULL, 0));
+    TEST_ASSERT_EQUAL(MB_EINVAL, mb_set_slave_id(NULL, (const uint8_t[]){1, 0xFF}, 2));
 }
 
 static void test_serial_parameters_are_checked(void)
@@ -421,8 +421,12 @@ static void test_default_slave_id(void)
 static void test_slave_id_arguments(void)
 {
     start();
-    TEST_ASSERT_EQUAL(MB_EINVAL, mb_set_slave_id(&mb, 1, true, NULL, 3));
-    TEST_ASSERT_EQUAL(MB_OK, mb_set_slave_id(&mb, 1, true, NULL, 0));
+    static const uint8_t id[MB_PDU_SIZE_MAX - 1] = {1, 0xFF};
+    TEST_ASSERT_EQUAL(MB_EINVAL, mb_set_slave_id(&mb, NULL, 2));
+    TEST_ASSERT_EQUAL(MB_EINVAL, mb_set_slave_id(&mb, id, 1)); /* no run indicator */
+    TEST_ASSERT_EQUAL(MB_ENORES, mb_set_slave_id(&mb, id, MB_PDU_SIZE_MAX - 1));
+    TEST_ASSERT_EQUAL(MB_OK, mb_set_slave_id(&mb, id, MB_PDU_SIZE_MAX - 2));
+    TEST_ASSERT_EQUAL(MB_OK, mb_set_slave_id(&mb, id, 2));
 }
 
 static mb_exception_t handler_ok(mb_t *m, const mb_request_t *req, uint8_t *pdu, uint16_t *len)
@@ -437,15 +441,19 @@ static mb_exception_t handler_ok(mb_t *m, const mb_request_t *req, uint8_t *pdu,
 static void test_handler_table_full(void)
 {
     start();
-    /* MB_FUNC_HANDLERS_MAX (16) minus the 12 built-in handlers */
+    /* MB_FUNC_HANDLERS_MAX (4) custom handlers; the built-in ones need no slot */
+    TEST_ASSERT_EQUAL(4, MB_FUNC_HANDLERS_MAX);
     TEST_ASSERT_EQUAL(MB_OK, mb_register_handler(&mb, 0x41, handler_ok));
     TEST_ASSERT_EQUAL(MB_OK, mb_register_handler(&mb, 0x42, handler_ok));
     TEST_ASSERT_EQUAL(MB_OK, mb_register_handler(&mb, 0x43, handler_ok));
     TEST_ASSERT_EQUAL(MB_OK, mb_register_handler(&mb, 0x44, handler_ok));
     TEST_ASSERT_EQUAL(MB_ENORES, mb_register_handler(&mb, 0x45, handler_ok));
-    /* replacing still works when full */
-    TEST_ASSERT_EQUAL(MB_OK, mb_register_handler(&mb, 0x03, handler_ok));
+    /* replacing a built-in handler takes a slot */
+    TEST_ASSERT_EQUAL(MB_ENORES, mb_register_handler(&mb, 0x03, handler_ok));
+    /* replacing a custom handler, or removing a built-in one, does not */
     TEST_ASSERT_EQUAL(MB_OK, mb_register_handler(&mb, 0x44, handler_ok));
+    TEST_ASSERT_EQUAL(MB_OK, mb_register_handler(&mb, 0x04, NULL));
+    TEST_ASSERT_EQUAL(MB_OK, mb_register_handler(&mb, 0x04, mb_func_read_input_registers));
     /* freeing a slot makes room */
     TEST_ASSERT_EQUAL(MB_OK, mb_register_handler(&mb, 0x42, NULL));
     TEST_ASSERT_EQUAL(MB_OK, mb_register_handler(&mb, 0x45, handler_ok));

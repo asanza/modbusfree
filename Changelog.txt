@@ -18,8 +18,17 @@ UNRELEASED modbusfree 2.0.0
       "illegal function".
   - FEATURES (ALL) : Built-in single-slot event store; ports only provide an
       event queue if they want one (e.g. an RTOS queue).
-  - FEATURES (ALL) : Handler table per instance. Built-in handlers can be
-      replaced or removed, and are public.
+  - FEATURES (ALL) : Built-in handlers live in flash; each instance has
+      MODBUSFREE_HANDLERS_MAX (default 4) slots for custom handlers. Built-in
+      handlers can be replaced or removed, and are public.
+  - FEATURES (ALL) : MODBUSFREE_PDU_SIZE_MAX (12..253) sizes the frame
+      buffers for a small data model. Reads whose response would not fit,
+      and requests too long for the buffer, are answered with exception 03;
+      a too long serial request is still checked (CRC/LRC) before that.
+  - FEATURES (ALL) : mb_set_slave_id(mb, data, len) references the Report
+      Slave ID data instead of copying it; MODBUSFREE_SLAVE_ID_SIZE is gone.
+  - FEATURES (ASCII) : MODBUSFREE_ASCII_TX_CHUNK sets the block size of
+      buffered ASCII transmission.
   - FEATURES (ALL) : Transmit delay is the runtime tx_delay_ms setting, for
       RTU and ASCII alike (1.x applied the RTU delay only without ASCII).
   - FEATURES (ALL) : One public header, modbusfree.h. All settings are CMake
@@ -36,14 +45,15 @@ UNRELEASED modbusfree 2.0.0
       An optional authorize() callback is asked about every access before
       any data is touched; FC23 and multi-record requests are authorized
       completely first.
-  - FEATURES (ALL) : Per-instance counters, read with mb_get_stats(),
-      following the FC08 diagnostics counters (MODBUSFREE_STATS).
+  - FEATURES (ALL) : Per-instance 16-bit counters, read with
+      mb_get_stats(), following the FC08 diagnostics counters
+      (MODBUSFREE_STATS).
   - FEATURES (ALL) : mb_poll() checks, executes and answers a request in
       one step; MB_EV_EXECUTE is gone.
   - FEATURES (SER) : A request that arrives while another executes is
       answered with exception 06 (slave busy).
   - FEATURES (TCP) : The stack frames the TCP stream itself, in its own
-      260-byte buffer: ports call mb_port_on_tcp_data() and
+      buffer: ports call mb_port_on_tcp_data() and
       mb_port_on_tcp_reset() and provide tcp_send instead of
       tcp_get_request and tcp_send_response. mb_config_t.tcp_unit_id makes
       the server answer one unit identifier only.

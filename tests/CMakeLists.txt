@@ -63,6 +63,32 @@ foreach(src ${TEST_SOURCES})
     endforeach()
 endforeach()
 
+# A reduced build: MB_PDU_SIZE_MAX 32, one custom handler slot and 5 byte
+# ASCII transmit blocks, for the behaviour that depends on them.
+mbf_test_config(small MB_TCP_ENABLED=1 MB_FUNC_READ_FILE_ENABLED=1 MB_FUNC_WRITE_FILE_ENABLED=1
+    MB_PDU_SIZE_MAX=32 MB_FUNC_HANDLERS_MAX=1
+    MB_SER_TX_CHUNK=5)
+add_library(mbf_test_core_small STATIC ${MODBUSFREE_SOURCES})
+target_include_directories(mbf_test_core_small
+    PUBLIC ${MBF_CONFIG_DIR} ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src)
+target_compile_features(mbf_test_core_small PUBLIC c_std_99)
+set_target_properties(mbf_test_core_small PROPERTIES C_EXTENSIONS OFF)
+target_compile_options(mbf_test_core_small PRIVATE ${MODBUSFREE_WARNINGS} ${MBF_SAN})
+target_link_options(mbf_test_core_small PUBLIC ${MBF_SAN})
+foreach(flavour builtin bufio)
+    add_library(mbf_test_support_small_${flavour} STATIC ${SUPPORT_SOURCES})
+    target_include_directories(mbf_test_support_small_${flavour} PUBLIC support)
+    target_link_libraries(mbf_test_support_small_${flavour} PUBLIC mbf_test_core_small unity)
+    target_compile_options(mbf_test_support_small_${flavour} PUBLIC ${MBF_SAN})
+    target_compile_options(mbf_test_support_small_${flavour} PRIVATE -Wall -Wextra)
+    set(exe test_small_pdu_${flavour})
+    add_executable(${exe} small/test_small_pdu.c)
+    target_link_libraries(${exe} PRIVATE mbf_test_support_small_${flavour})
+    target_compile_options(${exe} PRIVATE -Wall -Wextra)
+    add_test(NAME ${exe} COMMAND ${exe})
+endforeach()
+target_compile_definitions(mbf_test_support_small_bufio PUBLIC H_BUFFERED_IO)
+
 # Reduced configurations must compile without warnings and link: a program
 # that initialises every enabled mode against a stub port.
 function(mbf_config_check name)
@@ -93,7 +119,8 @@ mbf_config_check(all_functions MB_TCP_ENABLED=1
     MB_FUNC_READ_FILE_ENABLED=1 MB_FUNC_WRITE_FILE_ENABLED=1)
 mbf_config_check(tx_complete_empty MB_RTU_TX_COMPLETE_EMPTY=1)
 mbf_config_check(no_asserts MB_ASSERT_ENABLED=0 MB_FUNC_HANDLERS_MAX=20)
-mbf_config_check(small_tables MB_FUNC_HANDLERS_MAX=10 MB_FUNC_OTHER_REP_SLAVEID_BUF=2)
+mbf_config_check(small_tables MB_FUNC_HANDLERS_MAX=0 MB_PDU_SIZE_MAX=12 MB_SER_TX_CHUNK=1
+    MB_TCP_ENABLED=1 MB_FUNC_READ_FILE_ENABLED=1 MB_FUNC_WRITE_FILE_ENABLED=1)
 mbf_config_check(no_stats MB_STATS_ENABLED=0 MB_TCP_ENABLED=1)
 
 # The library must also build without CMake, from a copy of the example

@@ -42,20 +42,19 @@
 
 #define SER (mb->io.ser)
 
-#define RTU_SIZE_MAX 256 /* address + 253 byte PDU + CRC */
+/* Largest frame of the protocol: address + 253 byte PDU + CRC. A longer
+ * one is an overrun; a shorter one that does not fit the buffer is
+ * answered with exception 03 (mb_ser.c). */
+#define RTU_SIZE_MAX (1 + MB_PDU_SIZE_PROTOCOL_MAX + 2)
 #define RTU_ADDR_OFF 0
 #define RTU_PDU_OFF 1
-
-#if RTU_SIZE_MAX > MB_SER_BUF_SIZE
-#error "serial buffer too small for RTU"
-#endif
 
 enum
 {
     RX_INIT,  /* waiting for t3.5 of silence after start-up */
     RX_IDLE,  /* waiting for a frame */
     RX_RCV,   /* receiving a frame */
-    RX_ERROR, /* frame too long: wait for its end */
+    RX_ERROR, /* frame too long for Modbus: wait for its end */
 };
 
 enum
@@ -198,8 +197,7 @@ static void rtu_rx_byte(mb_t *mb, uint8_t byte)
     default:
         if (!mb_ser_frame_byte(mb, byte, RTU_SIZE_MAX))
         {
-            MB_COUNT(mb, overruns);
-            SER.rx_state = RX_ERROR;
+            SER.rx_state = RX_ERROR; /* counted as an overrun */
         }
         break;
     }

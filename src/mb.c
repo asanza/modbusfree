@@ -39,7 +39,8 @@
 
 #include <string.h>
 
-/* Built-in handlers installed by mb_init(). */
+/* Built-in handlers, in flash. Each instance can switch them off one by one
+ * (mb_t.builtin_off, one bit per entry) and override them in its RAM table. */
 static const struct
 {
     uint8_t function_code;
@@ -87,8 +88,39 @@ static const struct
 
 #define DEFAULT_HANDLER_COUNT (sizeof(default_handlers) / sizeof(default_handlers[0]) - 1)
 
-/* Compile-time check: MB_FUNC_HANDLERS_MAX must hold the built-in handlers. */
-typedef char mb_handler_table_too_small[DEFAULT_HANDLER_COUNT <= MB_FUNC_HANDLERS_MAX ? 1 : -1];
+/* Compile-time check: mb_t.builtin_off has a bit for every built-in handler. */
+typedef char mb_builtin_mask_too_small[DEFAULT_HANDLER_COUNT <= 16 ? 1 : -1];
+
+/* Index of the built-in handler for `function_code`, or of the terminating
+ * entry (handler NULL) if there is none. */
+static size_t find_builtin(uint8_t function_code)
+{
+    size_t i = 0;
+    while (default_handlers[i].handler != NULL &&
+           default_handlers[i].function_code != function_code)
+    {
+        i++;
+    }
+    return i;
+}
+
+/* Index of the custom handler for `function_code`, or MB_FUNC_HANDLERS_MAX. */
+static size_t find_custom(const mb_t *mb, uint8_t function_code)
+{
+#if MB_FUNC_HANDLERS_MAX > 0
+    for (size_t i = 0; i < MB_FUNC_HANDLERS_MAX; i++)
+    {
+        if (mb->handler_codes[i] == function_code)
+        {
+            return i;
+        }
+    }
+#else
+    (void)mb;
+    (void)function_code;
+#endif
+    return MB_FUNC_HANDLERS_MAX;
+}
 
 /* ------------------------------- helpers ------------------------------- */
 
@@ -259,16 +291,10 @@ mb_err_t mb_init(mb_t *mb, const mb_config_t *config)
     mb->address = serial ? config->slave_address : config->tcp_unit_id;
     mb->tx_delay_ms = serial ? config->tx_delay_ms : 0;
 
-    for (size_t i = 0; default_handlers[i].handler != NULL; i++)
-    {
-        mb->handlers[i].function_code = default_handlers[i].function_code;
-        mb->handlers[i].handler = default_handlers[i].handler;
-    }
-
 #if MB_FUNC_OTHER_REP_SLAVEID_ENABLED
-    mb->slave_id[0] = 0x00;
-    mb->slave_id[1] = 0xFF;
-    mb->slave_id_len = 2;
+    static const uint8_t default_slave_id[] = {0x00, 0xFF}; /* id 0, running */
+    mb->slave_id = default_slave_id;
+    mb->slave_id_len = sizeof(default_slave_id);
 #endif
 
     mb_err_t status = transport->init(mb, config);
@@ -342,12 +368,17 @@ static mb_handler_t find_handler(const mb_t *mb, uint8_t function_code)
     {
         return NULL;
     }
-    for (size_t i = 0; i < MB_FUNC_HANDLERS_MAX; i++)
+#if MB_FUNC_HANDLERS_MAX > 0
+    size_t custom = find_custom(mb, function_code);
+    if (custom < MB_FUNC_HANDLERS_MAX)
     {
-        if (mb->handlers[i].function_code == function_code)
-        {
-            return mb->handlers[i].handler;
-        }
+        return mb->handler_fns[custom];
+    }
+#endif
+    size_t builtin = find_builtin(function_code);
+    if (default_handlers[builtin].handler != NULL && (mb->builtin_off & (1u << builtin)) == 0)
+    {
+        return default_handlers[builtin].handler;
     }
     return NULL;
 }
@@ -361,21 +392,15 @@ static mb_err_t process_frame(mb_t *mb)
     uint8_t *pdu = NULL;
     uint16_t len = 0;
 
-    switch (mb->transport->receive(mb, &unit, &pdu, &len))
+    mb_rx_t rx = mb->transport->receive(mb, &unit, &pdu, &len);
+    switch (rx)
     {
     case MB_RX_NONE:
         return MB_OK;
     case MB_RX_BAD:
         return MB_EIO;
-    case MB_RX_BUSY:
-        /* A request that arrived while another was executing. */
-        MB_COUNT_LOCKED(mb, server_messages);
-        MB_COUNT_LOCKED(mb, exceptions);
-        MB_COUNT_LOCKED(mb, busy);
-        pdu[0] = (uint8_t)(pdu[0] | MB_FUNC_ERROR);
-        pdu[1] = (uint8_t)MB_EX_SLAVE_BUSY;
-        return respond(mb, pdu, 2);
     case MB_RX_REQUEST:
+    case MB_RX_REJECT:
     default:
         break;
     }
@@ -396,10 +421,19 @@ static mb_err_t process_frame(mb_t *mb)
     MB_COUNT_LOCKED(mb, server_messages);
 
     mb_exception_t exception = MB_EX_ILLEGAL_FUNCTION;
-    mb_handler_t handler = find_handler(mb, req.function_code);
-    if (handler != NULL)
+    if (rx == MB_RX_REJECT)
     {
-        exception = handler(mb, &req, pdu, &len);
+        /* Not executed: the transport decided the exception (a serial
+         * reject is never a broadcast). */
+        exception = (mb_exception_t)pdu[1];
+    }
+    else
+    {
+        mb_handler_t handler = find_handler(mb, req.function_code);
+        if (handler != NULL)
+        {
+            exception = handler(mb, &req, pdu, &len);
+        }
     }
 
     /* Broadcasts are executed but never answered. */
@@ -467,42 +501,38 @@ mb_err_t mb_register_handler(mb_t *mb, uint8_t function_code, mb_handler_t handl
         return MB_EINVAL;
     }
 
+    size_t builtin = find_builtin(function_code);
+    bool has_builtin = default_handlers[builtin].handler != NULL;
+    bool is_builtin = has_builtin && default_handlers[builtin].handler == handler;
+    /* A custom slot only for a handler that is not the code's own built-in. */
+    bool custom_needed = handler != NULL && !is_builtin;
+
     mb_err_t status = MB_OK;
     mb_enter_critical(mb);
-    if (handler != NULL)
+    size_t custom = find_custom(mb, function_code);
+    if (custom == MB_FUNC_HANDLERS_MAX && custom_needed)
     {
-        size_t slot = MB_FUNC_HANDLERS_MAX;
-        for (size_t i = 0; i < MB_FUNC_HANDLERS_MAX; i++)
-        {
-            if (mb->handlers[i].function_code == function_code)
-            {
-                slot = i;
-                break;
-            }
-            if (slot == MB_FUNC_HANDLERS_MAX && mb->handlers[i].function_code == MB_FUNC_NONE)
-            {
-                slot = i; /* first free slot, unless the code is found later */
-            }
-        }
-        if (slot < MB_FUNC_HANDLERS_MAX)
-        {
-            mb->handlers[slot].function_code = function_code;
-            mb->handlers[slot].handler = handler;
-        }
-        else
+        custom = find_custom(mb, MB_FUNC_NONE); /* a free slot */
+        if (custom == MB_FUNC_HANDLERS_MAX)
         {
             status = MB_ENORES;
         }
     }
-    else
+    if (status == MB_OK)
     {
-        for (size_t i = 0; i < MB_FUNC_HANDLERS_MAX; i++)
+#if MB_FUNC_HANDLERS_MAX > 0
+        if (custom < MB_FUNC_HANDLERS_MAX)
         {
-            if (mb->handlers[i].function_code == function_code)
-            {
-                mb->handlers[i].function_code = MB_FUNC_NONE;
-                mb->handlers[i].handler = NULL;
-            }
+            mb->handler_codes[custom] = custom_needed ? function_code : (uint8_t)MB_FUNC_NONE;
+            mb->handler_fns[custom] = custom_needed ? handler : NULL;
+        }
+#endif
+        if (has_builtin)
+        {
+            /* Off when removed; a replacement lives in the custom table. */
+            uint16_t bit = (uint16_t)(1u << builtin);
+            mb->builtin_off =
+                (uint16_t)(handler == NULL ? mb->builtin_off | bit : mb->builtin_off & ~bit);
         }
     }
     mb_exit_critical(mb);
@@ -517,7 +547,7 @@ void *mb_get_user(const mb_t *mb)
 /* ------------------------------- counters ------------------------------ */
 
 #if MB_STATS_ENABLED
-void mb_count_locked(mb_t *mb, uint32_t *counter)
+void mb_count_locked(mb_t *mb, uint16_t *counter)
 {
     mb_enter_critical(mb);
     (*counter)++;

@@ -37,16 +37,23 @@ static void test_fc17_run_indicator_off(void)
     EXPECT_RSP(BYTES(0x11), BYTES(0x11, 2, 0x07, 0x00));
 }
 
-static void test_fc17_slave_id_buffer_limit(void)
+#define PDU_MAX 253 /* MB_PDU_SIZE_MAX of the test build */
+
+static void test_fc17_slave_id_limit(void)
 {
-    uint8_t extra[40];
-    for (int i = 0; i < 40; i++)
+    uint8_t extra[250];
+    for (int i = 0; i < 250; i++)
     {
         extra[i] = (uint8_t)i;
     }
-    /* MB_FUNC_OTHER_REP_SLAVEID_BUF is 32: id + run indicator + 30 bytes. */
-    TEST_ASSERT_EQUAL(H_ENORES, h_set_slave_id(1, true, extra, 31));
-    TEST_ASSERT_EQUAL(H_OK, h_set_slave_id(1, true, extra, 30));
+    /* The response must fit a PDU: fc, byte count, id, run indicator and
+     * PDU_MAX - 4 more bytes. */
+    TEST_ASSERT_EQUAL(H_ENORES, h_set_slave_id(1, true, extra, PDU_MAX - 3));
+    TEST_ASSERT_EQUAL(H_OK, h_set_slave_id(1, true, extra, PDU_MAX - 4));
+    uint8_t rsp[300];
+    TEST_ASSERT_EQUAL_INT(PDU_MAX, xfer(BYTES(0x11), rsp));
+    TEST_ASSERT_EQUAL_HEX8(PDU_MAX - 2, rsp[1]);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(extra, &rsp[4], PDU_MAX - 4);
 }
 
 static void test_fc17_maximum_slave_id(void)
@@ -269,7 +276,7 @@ int main(void)
     FOR_EACH_MODE({
         RUN_TEST(test_fc17_report_slave_id);
         RUN_TEST(test_fc17_run_indicator_off);
-        RUN_TEST(test_fc17_slave_id_buffer_limit);
+        RUN_TEST(test_fc17_slave_id_limit);
         RUN_TEST(test_fc17_maximum_slave_id);
         RUN_TEST(test_fc20_read_file_record);
         RUN_TEST(test_fc20_read_123_records_is_the_maximum);

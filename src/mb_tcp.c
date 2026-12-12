@@ -52,7 +52,9 @@
 #define MBAP_SIZE 7
 #define MBAP_PROTOCOL_ID 0
 #define MBAP_LEN_MIN (1 + MB_PDU_SIZE_MIN)
-#define MBAP_LEN_MAX (1 + MB_PDU_SIZE_MAX)
+/* Longer is not Modbus. Up to this, an ADU that does not fit the buffer
+ * (MB_PDU_SIZE_MAX below the protocol's) is answered with exception 03. */
+#define MBAP_LEN_MAX (1 + MB_PDU_SIZE_PROTOCOL_MAX)
 
 static mb_err_t tcp_init(mb_t *mb, const mb_config_t *config)
 {
@@ -121,7 +123,12 @@ mb_err_t mb_port_on_tcp_data(mb_t *mb, const uint8_t *data, uint16_t len, uint16
         uint16_t want =
             pos < MBAP_SIZE ? (uint16_t)(MBAP_SIZE - pos) : (uint16_t)(adu_size(mb) - pos);
         uint16_t chunk = (uint16_t)(len - n) < want ? (uint16_t)(len - n) : want;
-        memcpy(&TCP.buf[pos], &data[n], chunk);
+        /* What does not fit the buffer is counted but not stored. */
+        if (pos < sizeof(TCP.buf))
+        {
+            uint16_t room = (uint16_t)(sizeof(TCP.buf) - pos);
+            memcpy(&TCP.buf[pos], &data[n], (size_t)(chunk < room ? chunk : room));
+        }
         n = (uint16_t)(n + chunk);
         pos = (uint16_t)(pos + chunk);
         TCP.pos = pos;
@@ -137,6 +144,10 @@ mb_err_t mb_port_on_tcp_data(mb_t *mb, const uint8_t *data, uint16_t len, uint16
                 *taken = n;
                 MB_COUNT_LOCKED(mb, bus_errors);
                 return MB_EIO;
+            }
+            if (adu_size(mb) > sizeof(TCP.buf))
+            {
+                MB_COUNT_LOCKED(mb, overruns);
             }
         }
         if (pos > MBAP_SIZE - 1 && pos == adu_size(mb))
@@ -206,6 +217,13 @@ static mb_rx_t tcp_receive(mb_t *mb, uint8_t *unit, uint8_t **pdu, uint16_t *len
     }
     *unit = TCP.buf[MBAP_UID];
     *pdu = &TCP.buf[MBAP_SIZE];
+    if (TCP.pos > sizeof(TCP.buf))
+    {
+        /* Too long for the buffer: only the function code is kept. */
+        TCP.buf[MBAP_SIZE + 1] = (uint8_t)MB_EX_ILLEGAL_DATA_VALUE;
+        *len = 2;
+        return MB_RX_REJECT;
+    }
     *len = (uint16_t)(TCP.pos - MBAP_SIZE);
     return MB_RX_REQUEST;
 }

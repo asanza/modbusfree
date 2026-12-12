@@ -41,7 +41,7 @@
 #define READ_ADDR_OFF (MB_PDU_DATA_OFF)
 #define READ_COUNT_OFF (MB_PDU_DATA_OFF + 2)
 #define READ_SIZE 4
-#define READ_COUNT_MAX 0x007D
+#define READ_COUNT_MAX MB_READ_REGS_MAX
 
 /* Response: fc, bytes(1), values */
 #define RSP_BYTES_OFF (MB_PDU_DATA_OFF)

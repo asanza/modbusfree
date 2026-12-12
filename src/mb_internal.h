@@ -72,9 +72,10 @@ enum
  *              stored; a serial frame is followed with a running checksum
  *              (the "shadow") so it can be answered "busy" afterwards.
  *   DRAINING   serial: mb_poll() is done, but a shadow frame is still
- *              arriving; its end decides between NONE and BUSY.
- *   BUSY       serial: a valid request arrived during execution and waits
- *              for mb_poll() to answer it with exception 06.
+ *              arriving; its end decides between NONE and REJECT.
+ *   REJECT     serial: a valid request waits for mb_poll() to answer it with
+ *              an exception without executing it: 06 if it arrived during
+ *              execution, 03 if it did not fit the buffer (io.ser.reject).
  */
 enum
 {
@@ -82,7 +83,7 @@ enum
     MB_HOLD_WAITING,
     MB_HOLD_EXECUTING,
     MB_HOLD_DRAINING,
-    MB_HOLD_BUSY
+    MB_HOLD_REJECT
 };
 
 /* What a transport's receive() found. */
@@ -91,7 +92,8 @@ typedef enum
     MB_RX_NONE,    /* nothing to do: the frame was cancelled */
     MB_RX_BAD,     /* bad checksum or format: dropped and counted */
     MB_RX_REQUEST, /* a request to execute */
-    MB_RX_BUSY     /* a request to answer with exception 06 */
+    MB_RX_REJECT   /* a request not to execute: the PDU is the function code
+                    * followed by the exception to answer with */
 } mb_rx_t;
 
 /* A transmission mode. All functions run in task context except the on_*
@@ -148,7 +150,7 @@ static inline void mb_exit_critical(mb_t *mb)
  * handlers (in them, or inside a critical section), MB_COUNT_LOCKED from
  * task context otherwise. */
 #if MB_STATS_ENABLED
-void mb_count_locked(mb_t *mb, uint32_t *counter);
+void mb_count_locked(mb_t *mb, uint16_t *counter);
 #define MB_COUNT(mb, field) ((mb)->stats.field++)
 #define MB_COUNT_LOCKED(mb, field) mb_count_locked((mb), &(mb)->stats.field)
 #else
@@ -161,6 +163,13 @@ static inline uint16_t mb_get_u16(const uint8_t *p)
 {
     return (uint16_t)(((unsigned)p[0] << 8) | p[1]);
 }
+
+/* Largest number of registers, or of coils and discrete inputs, a read
+ * response can carry: the protocol's limit, or less if MB_PDU_SIZE_MAX is
+ * smaller (the response is function code, byte count, data). */
+#define MB_MIN(a, b) ((a) < (b) ? (a) : (b))
+#define MB_READ_REGS_MAX MB_MIN(0x007D, (MB_PDU_SIZE_MAX - 2) / 2)
+#define MB_READ_BITS_MAX MB_MIN(0x07D0, (MB_PDU_SIZE_MAX - 2) * 8)
 
 /* Maps a callback error to the exception sent to the master. */
 mb_exception_t mb_error_to_exception(mb_err_t error);
@@ -185,7 +194,10 @@ mb_exception_t mb_access(mb_t *mb, const mb_request_t *req, uint8_t *buf);
 
 #if MB_RTU_ENABLED || MB_ASCII_ENABLED
 /* Frame ownership shared by RTU and ASCII (mb_ser.c). The first three run
- * in the receive interrupt, the others in mb_poll(). */
+ * in the receive interrupt, the others in mb_poll(). mb_ser_frame_byte()
+ * returns false (and counts an overrun) once a frame exceeds `max`, the
+ * largest frame of the protocol; a frame within that limit but too long for
+ * the buffer is followed without storing it. */
 void mb_ser_frame_start(mb_t *mb);
 bool mb_ser_frame_byte(mb_t *mb, uint8_t byte, uint16_t max);
 bool mb_ser_frame_end(mb_t *mb, bool complete);

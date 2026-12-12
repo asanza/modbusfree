@@ -92,14 +92,20 @@
 #if MB_ASCII_TIMEOUT_SEC < 1 || MB_ASCII_TIMEOUT_SEC > 3
 #error "modbusfree: MB_ASCII_TIMEOUT_SEC must be 1..3 (the timer counts 50us ticks in 16 bits)"
 #endif
-#if MB_FUNC_OTHER_REP_SLAVEID_BUF < 2 || MB_FUNC_OTHER_REP_SLAVEID_BUF > 251
-#error "modbusfree: MB_FUNC_OTHER_REP_SLAVEID_BUF must be 2..251"
+#if !defined(MB_STATS_ENABLED) || !defined(MB_PDU_SIZE_MAX) || !defined(MB_SER_TX_CHUNK)
+#error "modbusfree: modbusfree_config.h is out of date (compare it with the example)"
 #endif
-#if MB_FUNC_HANDLERS_MAX < 1 || MB_FUNC_HANDLERS_MAX > 127
-#error "modbusfree: MB_FUNC_HANDLERS_MAX must be 1..127"
+#ifdef MB_FUNC_OTHER_REP_SLAVEID_BUF
+#error "modbusfree: MB_FUNC_OTHER_REP_SLAVEID_BUF is gone: mb_set_slave_id() references the data"
 #endif
-#ifndef MB_STATS_ENABLED
-#error "modbusfree: MB_STATS_ENABLED missing from modbusfree_config.h (see the example)"
+#if MB_FUNC_HANDLERS_MAX < 0 || MB_FUNC_HANDLERS_MAX > 127
+#error "modbusfree: MB_FUNC_HANDLERS_MAX must be 0..127"
+#endif
+#if MB_PDU_SIZE_MAX < 12 || MB_PDU_SIZE_MAX > 253
+#error "modbusfree: MB_PDU_SIZE_MAX must be 12..253"
+#endif
+#if MB_SER_TX_CHUNK < 1 || MB_SER_TX_CHUNK > 513
+#error "modbusfree: MB_SER_TX_CHUNK must be 1..513"
 #endif
 
 #ifdef __cplusplus
@@ -135,8 +141,12 @@ typedef struct mb_instance mb_t;
 
 /* -------------------------------- limits ------------------------------- */
 
-/** Maximum size of a protocol data unit (function code + data). */
-#define MB_PDU_SIZE_MAX 253
+/* MB_PDU_SIZE_MAX, the largest PDU (function code + data) the stack
+ * accepts and sends, comes from modbusfree_config.h. The protocol allows
+ * MB_PDU_SIZE_PROTOCOL_MAX. */
+
+/** Maximum size of a PDU allowed by the protocol. */
+#define MB_PDU_SIZE_PROTOCOL_MAX 253
 /** Minimum size of a PDU (the function code). */
 #define MB_PDU_SIZE_MIN 1
 /** Offset of the function code in a PDU. */
@@ -480,35 +490,35 @@ typedef struct mb_callbacks
 
 /**
  * Counters of what an instance has seen, read with mb_get_stats(). Where the
- * Modbus diagnostics function (FC08) defines a counter, they follow it. They
- * wrap around.
+ * Modbus diagnostics function (FC08) defines a counter, they follow it. Like
+ * those, they are 16 bits wide and wrap around.
  */
 typedef struct mb_stats
 {
     /** Frames with a good checksum, for any slave; TCP: ADUs (FC08 0x0B). */
-    uint32_t bus_messages;
+    uint16_t bus_messages;
     /** Frames with a bad checksum or format; TCP: bad MBAP headers (0x0C). */
-    uint32_t bus_errors;
+    uint16_t bus_errors;
     /** Exception responses sent (0x0D). */
-    uint32_t exceptions;
+    uint16_t exceptions;
     /** Requests for this server, broadcasts included (0x0E). */
-    uint32_t server_messages;
+    uint16_t server_messages;
     /** Requests for this server that got no response (0x0F). */
-    uint32_t no_responses;
+    uint16_t no_responses;
     /** Slave busy exceptions sent (0x11). */
-    uint32_t busy;
+    uint16_t busy;
     /** Frames too long for the buffer (0x12). */
-    uint32_t overruns;
+    uint16_t overruns;
     /** Requests dropped before execution because the master moved on. */
-    uint32_t cancelled;
+    uint16_t cancelled;
     /** Responses not sent because the master moved on or the TCP
      * connection was reset. */
-    uint32_t dropped;
+    uint16_t dropped;
     /** Accesses refused by authorize(). */
-    uint32_t denied;
+    uint16_t denied;
     /** Port contract violations that were ignored, such as characters
      * received while transmitting. */
-    uint32_t port_errors;
+    uint16_t port_errors;
 } mb_stats_t;
 
 /** Instance configuration, used by mb_init(). Fields not needed by the mode
@@ -537,15 +547,10 @@ typedef struct mb_config
 } mb_config_t;
 
 /** Size of the serial frame buffer: address + PDU + CRC. */
-#define MB_SER_BUF_SIZE 256
+#define MB_SER_BUF_SIZE (MB_PDU_SIZE_MAX + 3)
 
-/** Largest block passed to serial_send() in ASCII mode, which encodes the
- * frame into a buffer of this size as it goes. RTU sends from the frame
- * buffer in one block. */
-#define MB_SER_TX_CHUNK 32
-
-/** Size of a Modbus TCP ADU: MBAP header + PDU. */
-#define MB_TCP_ADU_SIZE_MAX 260
+/** Size of the TCP frame buffer: MBAP header + PDU. */
+#define MB_TCP_ADU_SIZE_MAX (MB_PDU_SIZE_MAX + 7)
 
 /**
  * Instance storage. Allocate it statically or on the stack and pass it to
@@ -558,26 +563,28 @@ struct mb_instance
     const mb_callbacks_t *callbacks;
     void *user;
     const struct mb_transport *transport;
+#if MB_FUNC_OTHER_REP_SLAVEID_ENABLED
+    const uint8_t *slave_id; /* owned by the application */
+#endif
+#if MB_FUNC_HANDLERS_MAX > 0
+    /* handlers registered with mb_register_handler() */
+    mb_handler_t handler_fns[MB_FUNC_HANDLERS_MAX];
+    uint8_t handler_codes[MB_FUNC_HANDLERS_MAX];
+#endif
+    /* built-in handlers removed by the application, one bit each */
+    uint16_t builtin_off;
+    uint16_t tx_delay_ms;
 
     uint8_t state;
     uint8_t mode;
     uint8_t address; /* serial: slave address; TCP: unit id to answer, 0 for all */
-    uint16_t tx_delay_ms;
+#if MB_FUNC_OTHER_REP_SLAVEID_ENABLED
+    uint8_t slave_id_len;
+#endif
 
     /* built-in event slot */
     volatile bool ev_pending;
     volatile uint8_t ev;
-
-    struct
-    {
-        uint8_t function_code;
-        mb_handler_t handler;
-    } handlers[MB_FUNC_HANDLERS_MAX];
-
-#if MB_FUNC_OTHER_REP_SLAVEID_ENABLED
-    uint8_t slave_id[MB_FUNC_OTHER_REP_SLAVEID_BUF];
-    uint16_t slave_id_len;
-#endif
 
 #if MB_STATS_ENABLED
     mb_stats_t stats;
@@ -590,20 +597,23 @@ struct mb_instance
 #if MB_RTU_ENABLED || MB_ASCII_ENABLED
         struct
         {
+            uint8_t *volatile tx_cur;
+            volatile uint16_t rx_pos;
+            volatile uint16_t tx_count;
+            /* Every frame is followed with a running checksum, so that one
+             * that is not stored (it arrives while a request executes, or
+             * does not fit the buffer) can still be answered. */
+            volatile uint16_t shadow_len;
+            volatile uint16_t shadow_sum;
+            volatile uint8_t shadow;
+            volatile uint8_t shadow_addr;
+            volatile uint8_t shadow_fc;
+            volatile uint8_t reject; /* exception for MB_HOLD_REJECT */
             volatile uint8_t rx_state;
             volatile uint8_t tx_state;
             volatile uint8_t nibble;
             volatile uint8_t hold;
-            volatile uint16_t rx_pos;
-            volatile uint16_t tx_count;
-            uint8_t *volatile tx_cur;
-            /* a frame followed, not stored, while a request executes */
             volatile bool interrupted;
-            volatile uint8_t shadow;
-            volatile uint8_t shadow_addr;
-            volatile uint8_t shadow_fc;
-            volatile uint16_t shadow_len;
-            volatile uint16_t shadow_sum;
             volatile uint8_t rx_high; /* ASCII: high nibble of the byte */
             uint8_t buf[MB_SER_BUF_SIZE];
 #if MB_ASCII_ENABLED
@@ -614,9 +624,9 @@ struct mb_instance
 #if MB_TCP_ENABLED
         struct
         {
+            volatile uint16_t pos; /* bytes of the ADU received, stored or not */
             volatile uint8_t hold;
             volatile bool interrupted;
-            volatile uint16_t pos;
             uint8_t buf[MB_TCP_ADU_SIZE_MAX];
         } tcp;
 #endif
@@ -666,19 +676,28 @@ bool mb_event_pending(const mb_t *mb);
  * handler (built-in or not). A NULL handler removes the function code.
  * Call after mb_init().
  *
- * @return MB_OK, MB_EINVAL or MB_ENORES if the table is full.
+ * The built-in handlers are kept in a constant table and take no RAM. A
+ * custom handler takes one of the MB_FUNC_HANDLERS_MAX slots of the instance;
+ * registering a built-in handler for its own function code takes none (it
+ * just undoes a replacement or removal).
+ *
+ * @return MB_OK, MB_EINVAL or MB_ENORES if all slots are taken.
  */
 mb_err_t mb_register_handler(mb_t *mb, uint8_t function_code, mb_handler_t handler);
 
 /**
- * Sets the response of Report Slave ID (FC17): slave id, run indicator and
- * up to MB_FUNC_OTHER_REP_SLAVEID_BUF - 2 bytes of additional data. Until
- * set, the response holds slave id 0 and run indicator ON.
+ * Sets the response of Report Slave ID (FC17): `data` holds the slave id, the
+ * run indicator (0x00 OFF, 0xFF ON) and any additional data, `len` bytes in
+ * all. The data is not copied: it must stay valid while the instance uses
+ * it, and the application may update it in place (for example the run
+ * indicator) when mb_poll() is not running. Until set, the response holds
+ * slave id 0 and run indicator ON.
  *
- * @return MB_OK, MB_EINVAL or MB_ENORES if the data does not fit.
+ * @return MB_OK, MB_EINVAL for a NULL `data`, a `len` below 2, or if FC17 is
+ *         disabled, or MB_ENORES if the response would exceed
+ *         MB_PDU_SIZE_MAX (`len` up to MB_PDU_SIZE_MAX - 2).
  */
-mb_err_t mb_set_slave_id(mb_t *mb, uint8_t slave_id, bool is_running, const uint8_t *additional,
-                         uint16_t additional_len);
+mb_err_t mb_set_slave_id(mb_t *mb, const uint8_t *data, uint8_t len);
 
 /** The `user` pointer of the configuration, for custom handlers. */
 void *mb_get_user(const mb_t *mb);
@@ -695,9 +714,14 @@ void mb_clear_stats(mb_t *mb);
 /* ============================ built-in handlers ============================= */
 
 /*
- * mb_init() installs the handlers enabled in the configuration. They are public so
- * that an application can re-install one after replacing it, or call it from
- * its own handler. For access control, use mb_callbacks_t.authorize.
+ * The handlers enabled in the configuration answer their function codes
+ * unless the application replaces or removes them. They are public so that
+ * an application can re-install one after replacing it, or call it from its
+ * own handler. For access control, use mb_callbacks_t.authorize.
+ *
+ * With an MB_PDU_SIZE_MAX below the protocol's 253, a read whose response
+ * would not fit is answered with MB_EX_ILLEGAL_DATA_VALUE, as is a request
+ * too long for the frame buffer.
  */
 
 #if MB_FUNC_OTHER_REP_SLAVEID_ENABLED

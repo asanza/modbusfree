@@ -239,7 +239,19 @@ unsigned h_handler_calls(void)
 
 int h_set_slave_id(uint8_t id, bool running, const uint8_t *extra, uint16_t extra_len)
 {
-    return mb_set_slave_id(&g_mb, id, running, extra, extra_len);
+    /* mb_set_slave_id() keeps a reference: the data must outlive the call. */
+    static uint8_t data[255];
+    if (extra_len > sizeof(data) - 2)
+    {
+        return MB_ENORES;
+    }
+    data[0] = id;
+    data[1] = (uint8_t)(running ? 0xFF : 0x00);
+    if (extra_len > 0)
+    {
+        memcpy(&data[2], extra, extra_len);
+    }
+    return mb_set_slave_id(&g_mb, data, (uint8_t)(extra_len + 2));
 }
 
 /* ----------------------------- life cycle ----------------------------- */

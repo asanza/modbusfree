@@ -76,16 +76,29 @@
  */
 #define MB_RTU_TX_COMPLETE_EMPTY 0
 
+/** Largest block passed to serial_send() in ASCII mode (1..513). ASCII
+ * encodes the frame into a buffer of this size per instance as it goes; a
+ * smaller block saves RAM, a larger one needs fewer serial_send() calls.
+ * 513 holds a whole frame of the largest PDU. RTU sends from the frame
+ * buffer in one block.                    CMake: MODBUSFREE_ASCII_TX_CHUNK */
+#define MB_SER_TX_CHUNK 32
+
+/**
+ * Largest PDU (function code + data) the stack accepts and sends (12..253).
+ * The frame buffer of each instance is this plus 3 bytes (serial) or 7 bytes
+ * (TCP). Modbus allows 253; a device with a small data model can use less.
+ * Requests too long for the buffer, and reads whose response would not fit,
+ * are answered with exception 03 (illegal data value).
+ *                                            CMake: MODBUSFREE_PDU_SIZE_MAX
+ */
+#define MB_PDU_SIZE_MAX 253
+
 /* ----------------------------- functions ------------------------------- */
 
-/** Size of the per-instance function handler table (1..127).
- *                                           CMake: MODBUSFREE_HANDLERS_MAX */
-#define MB_FUNC_HANDLERS_MAX 16
-
-/** Bytes reserved per instance for the Report Slave ID response: slave id,
- * run indicator and additional data (2..251).
- *                                          CMake: MODBUSFREE_SLAVE_ID_SIZE */
-#define MB_FUNC_OTHER_REP_SLAVEID_BUF 32
+/** Number of custom handlers an instance can register with
+ * mb_register_handler() (0..127). The built-in handlers are constant and
+ * need no slot.                             CMake: MODBUSFREE_HANDLERS_MAX */
+#define MB_FUNC_HANDLERS_MAX 4
 
 /** FC01 Read Coils.                            CMake: MODBUSFREE_FUNC_FC01 */
 #define MB_FUNC_READ_COILS_ENABLED 1
@@ -125,7 +138,7 @@
 
 /* ------------------------------- misc ---------------------------------- */
 
-/** Per-instance counters for mb_get_stats() (44 bytes).
+/** Per-instance counters for mb_get_stats() (22 bytes).
  *                                                  CMake: MODBUSFREE_STATS */
 #define MB_STATS_ENABLED 1
 

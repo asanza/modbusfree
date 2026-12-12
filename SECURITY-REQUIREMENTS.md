@@ -6,7 +6,7 @@ stack, IA-xx for the people who integrate it) and a list of the tests that
 check it. CI runs `.github/scripts/check-trace.py`, which fails when a test
 named here no longer exists, so the list cannot quietly go out of date.
 
-Revision 0.1, 12 December 2026, for modbusfree 2.0.0.
+Revision 0.2, 12 December 2026, for modbusfree 2.0.0.
 
 ## What the stack is
 
@@ -153,33 +153,26 @@ The request passed to the application is, byte for byte, the request that
 passed SR-01 to SR-05. Characters that arrive between the check and the
 execution must not change it. Threat T3, CR 3.1 and CR 3.5.
 
-**Not met today, in RTU and ASCII.** After a frame is complete the receiver
-goes back to idle and stores new characters at the start of the same buffer
-the request is executed from. If characters arrive before `mb_poll()` runs
-the request, the stack executes a mix of the two. In the test below, six
-characters with no CRC, addressed to another slave, make the stack write
-0xBEEF to a register that only that unchecked frame named. The fuzzer found
-the same thing on its own, after about 22,000 inputs (well under a second),
-with `FUZZ_CHECK_FRAME_INTEGRITY` on.
+Met since revision 0.2. When a serial frame is complete, the stack holds
+it. Characters that arrive before it has been answered or dropped are not
+stored. If the master starts talking in that window, the request is still
+executed exactly as it was checked, the response is dropped because the
+master has moved on, and the new frame is lost (the master will repeat it).
+A frame that is not going to be answered (bad checksum, another slave,
+broadcast) frees the buffer straight away. The hold uses one byte that used
+to be padding, so `sizeof(mb_t)` has not changed.
 
-This happens without an attacker too. A master that times out and moves on
-to the next slave, or a second master on the bus, opens the same window, and
-it is wider with an RTOS or a slow main loop. FreeModbus 1.x has the same
-design (still true in the current EE-freemodbus `mbrtu.c`), so it is not a
-regression.
+Before the fix, the receiver went back to idle as soon as a frame was
+complete and stored new characters over the request still waiting to run.
+Six characters with no CRC, addressed to another slave, could make the stack
+write to a register that only that unchecked frame named. It did not need an
+attacker. A master that timed out and moved on to the next slave, or a
+second master on the bus, opened the same window. FreeModbus 1.x has the
+same flaw, and so does the current EE-freemodbus `mbrtu.c`.
 
-There are two ways to fix it.
+Checked by these tests:
 
-1. Once a frame is complete, stop storing characters until the response has
-   been sent or the request dropped, but keep noticing that the master has
-   started talking so the response is still dropped. This costs no RAM.
-2. Copy the checked request into its own buffer before executing it. This
-   costs 256 bytes per instance.
-
-Checked by these tests. Both fail until the fix; ctest expects the unit test
-to fail (`WILL_FAIL`), so CI stays green and flags it as soon as it passes.
-
-- `tests/test_security_shared_buffer.c` → test_bytes_received_before_execution_do_not_change_the_request
+- `tests/test_security_shared_buffer.c` → test_bytes_received_before_execution_do_not_change_the_request, test_response_is_dropped_and_the_next_request_answered, test_dropped_frames_release_the_buffer
 - `fuzz/fuzz_modbusfree.c` (built with `-DFUZZ_CHECK_FRAME_INTEGRITY`)
 
 ### SR-08 Bounded work and memory
@@ -296,7 +289,11 @@ filter it in its own code.
   Most of what it missed is configuration and API error handling, which the
   unit tests cover.
 - clang `--analyze`, gcc `-fanalyzer` and cppcheck report nothing.
-- SR-07 is not met (see above).
+- SR-07 was not met. The fuzzer found it on its own after about 22,000
+  inputs (well under a second) once `FUZZ_CHECK_FRAME_INTEGRITY` was on.
+- After the fix, all 57 test programs pass, and four more minutes of fuzzing
+  with and without `FUZZ_CHECK_FRAME_INTEGRITY` (about 27 million inputs in
+  total) found nothing.
 
 ## Keeping this file current
 

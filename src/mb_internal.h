@@ -60,6 +60,16 @@ enum
     MB_STATE_ENABLED
 };
 
+/* A serial request between "frame received" and its response. While it is
+ * held, received characters are not stored, so the buffer still contains the
+ * request that was checked when it is executed (SR-07). */
+enum
+{
+    MB_HOLD_NONE,       /* receiving normally */
+    MB_HOLD_REQUEST,    /* a complete frame waits in the buffer */
+    MB_HOLD_INTERRUPTED /* ... and the master has started talking again */
+};
+
 /* Address used for TCP requests: TCP has no slave address on the wire. */
 #define MB_TCP_PSEUDO_ADDRESS 255
 
@@ -75,6 +85,9 @@ typedef struct mb_transport
      * the response, which send() takes back. */
     mb_err_t (*receive)(mb_t *mb, uint8_t *address, uint8_t **pdu, uint16_t *len);
     mb_err_t (*send)(mb_t *mb, uint8_t address, uint8_t *pdu, uint16_t len);
+    /* Optional. The received frame is not going to be answered (bad
+     * checksum, another slave, broadcast): the receive buffer is free. */
+    void (*release)(mb_t *mb);
     /* Received characters, from mb_port_on_rx (one), _rx_bytes or _rx_frame
      * (end_of_frame set). */
     bool (*on_rx_bytes)(mb_t *mb, const uint8_t *data, uint16_t len, bool end_of_frame);

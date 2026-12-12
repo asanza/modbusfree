@@ -129,6 +129,7 @@ static void ascii_start(mb_t *mb)
     mb_enter_critical(mb);
     mb->ser.rx_state = RX_IDLE;
     mb->ser.tx_state = TX_IDLE;
+    mb->ser.rx_hold = MB_HOLD_NONE;
     mb->port->serial_enable(mb->port_ctx, true, false);
     mb_exit_critical(mb);
     (void)mb_port_post_event(mb, MB_EV_READY);
@@ -255,7 +256,11 @@ static mb_err_t ascii_send(mb_t *mb, uint8_t address, uint8_t *pdu, uint16_t len
     (void)pdu;
     MB_ASSERT(pdu == &mb->ser.buf[ASCII_PDU_OFF] && len <= MB_PDU_SIZE_MAX);
     mb_enter_critical(mb);
-    if (mb->ser.rx_state == RX_IDLE)
+    /* If the master has started a new frame we were too slow: drop the
+     * response. Either way the receive buffer is free again. */
+    bool interrupted = mb->ser.rx_hold == MB_HOLD_INTERRUPTED;
+    mb->ser.rx_hold = MB_HOLD_NONE;
+    if (!interrupted && mb->ser.rx_state == RX_IDLE)
     {
         uint8_t *buf = mb->ser.buf;
         uint16_t count = (uint16_t)(len + 1);
@@ -284,6 +289,13 @@ static mb_err_t ascii_send(mb_t *mb, uint8_t address, uint8_t *pdu, uint16_t len
     return status;
 }
 
+static void ascii_release(mb_t *mb)
+{
+    mb_enter_critical(mb);
+    mb->ser.rx_hold = MB_HOLD_NONE;
+    mb_exit_critical(mb);
+}
+
 static void ascii_begin_frame(mb_t *mb)
 {
     mb->ser.rx_pos = 0;
@@ -294,6 +306,17 @@ static void ascii_begin_frame(mb_t *mb)
 static bool ascii_rx_byte(mb_t *mb, uint8_t byte)
 {
     bool need_poll = false;
+
+    if (mb->ser.rx_hold != MB_HOLD_NONE)
+    {
+        /* A request waits in the buffer: do not overwrite it. A ':' means
+         * the master has started a new frame; that frame is lost. */
+        if (byte == ASCII_START)
+        {
+            mb->ser.rx_hold = MB_HOLD_INTERRUPTED;
+        }
+        return false;
+    }
 
     switch (mb->ser.rx_state)
     {
@@ -340,7 +363,9 @@ static bool ascii_rx_byte(mb_t *mb, uint8_t byte)
     case RX_WAIT_EOF:
         if (byte == ASCII_LF)
         {
+            /* Hold the frame until it has been answered or dropped. */
             mb->ser.rx_state = RX_IDLE;
+            mb->ser.rx_hold = MB_HOLD_REQUEST;
             need_poll = mb_port_post_event(mb, MB_EV_FRAME_RECEIVED);
         }
         else if (byte == ASCII_START)
@@ -436,6 +461,7 @@ const mb_transport_t mb_ascii_transport = {
     .close = ascii_close,
     .receive = ascii_receive,
     .send = ascii_send,
+    .release = ascii_release,
     .on_rx_bytes = ascii_on_rx_bytes,
     .on_tx_empty = ascii_on_tx_empty,
     .on_tx_done = ascii_on_tx_done,

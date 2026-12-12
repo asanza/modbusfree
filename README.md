@@ -62,7 +62,7 @@ cmake -S . -B build-arm -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi.cmak
       -DMODBUSFREE_CPU_FLAGS="-mcpu=cortex-m4 -mthumb"
 ```
 
-The library compiles to about 2.9 KB (TCP only), 3.7 KB (RTU only) or 5.1 KB
+The library compiles to about 2.9 KB (TCP only), 3.8 KB (RTU only) or 5.3 KB
 (all transports) of Cortex-M4 code at `-Os`. One instance (`sizeof(mb_t)`)
 takes 500 bytes with the default configuration (RTU and ASCII), mostly the
 256-byte serial frame buffer; 468 bytes without ASCII; 200 bytes in a TCP-only

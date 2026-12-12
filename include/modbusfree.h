@@ -221,7 +221,11 @@ typedef struct mb_port_ops
     /** Enables/disables the receiver and the transmitter. While the receiver
      * is enabled, call mb_port_on_rx() for every received character. While
      * the transmitter is enabled, call mb_port_on_tx_empty() whenever it can
-     * accept a character (including right after it has been enabled). */
+     * accept a character (including right after it has been enabled).
+     * The receiver stays enabled while a request waits for its response;
+     * keep delivering characters then. The stack does not store them (the
+     * request in the buffer must not change), but they tell it that the
+     * master has moved on, so the response is dropped. */
     void (*serial_enable)(void *ctx, bool rx_enable, bool tx_enable);
 
     /** Reads the received character. Called from mb_port_on_rx(). Optional:
@@ -477,6 +481,7 @@ struct mb_instance
         volatile uint8_t rx_state;
         volatile uint8_t tx_state;
         volatile uint8_t nibble;
+        volatile uint8_t rx_hold; /* request waiting for execution */
         volatile uint16_t rx_pos;
         volatile uint16_t tx_count;
         uint8_t *volatile tx_cur;

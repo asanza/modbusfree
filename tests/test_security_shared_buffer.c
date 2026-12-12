@@ -5,10 +5,11 @@
  * SR-07: a request is executed exactly as it was received and checked.
  *
  * The serial receiver stays enabled between "frame received" and "execute",
- * and writes into the same buffer the request is executed from. Characters
- * that arrive in that window (a second master, a master that timed out and
- * moved on to the next slave, noise, or an attacker on the bus) replace the
- * checked request before it runs. These tests fail until that is fixed.
+ * and the request is executed from the receive buffer. Characters that
+ * arrive in that window (a second master, a master that timed out and moved
+ * on to the next slave, noise, or an attacker on the bus) used to replace
+ * the checked request before it ran. Now they are dropped while a request
+ * is held, and the response is dropped because the master has moved on.
  */
 #include "test_common.h"
 
@@ -73,13 +74,69 @@ static void test_bytes_received_before_execution_do_not_change_the_request(void)
     /* Register 5 was only named in an unchecked frame for another slave. */
     TEST_ASSERT_EQUAL_HEX16_MESSAGE(0x1005, g_model.holding[5],
                                     "a frame that was never checked was executed");
-    /* Executing the checked request instead, or dropping it, is fine. */
-    TEST_ASSERT_TRUE(g_model.holding[0] == 0x1111 || g_model.holding[0] == 0x1000);
+    /* The checked request is executed as it was received. */
+    TEST_ASSERT_EQUAL_HEX16(0x1111, g_model.holding[0]);
+    TEST_ASSERT_EQUAL(1, g_model.calls);
+}
+
+static void test_response_is_dropped_and_the_next_request_answered(void)
+{
+    if (h_mode() == H_TCP)
+    {
+        TEST_IGNORE_MESSAGE("serial line only");
+    }
+    receive_checked_request();
+    start_another_frame();
+    TEST_ASSERT_EQUAL(H_EIO, h_poll()); /* executed, response dropped */
+    TEST_ASSERT_FALSE(h_serial_tx_enabled());
+    TEST_ASSERT_EQUAL(0, h_tx_len());
+
+    /* The rest of the interrupted frame and its gap, then a new request. */
+    (void)h_timer_fire();
+    (void)h_run();
+    h_tx_clear();
+    EXPECT_RSP(BYTES(0x03, 0x00, 0x00, 0x00, 0x01), BYTES(0x03, 2, 0x11, 0x11));
+}
+
+static void test_dropped_frames_release_the_buffer(void)
+{
+    if (h_mode() == H_TCP)
+    {
+        TEST_IGNORE_MESSAGE("serial line only");
+    }
+    /* A frame for another slave, a broadcast and a frame with a bad
+     * checksum are all held and then released without a response. */
+    uint8_t rsp[300];
+    TEST_ASSERT_EQUAL_INT(-1, h_transact(0x0B, write_reg0, sizeof(write_reg0), rsp, sizeof(rsp)));
+    TEST_ASSERT_EQUAL_INT(-1, h_transact(0x00, write_reg0, sizeof(write_reg0), rsp, sizeof(rsp)));
+    TEST_ASSERT_EQUAL_HEX16(0x1111, g_model.holding[0]);
+    static const uint8_t bad[] = {H_DEFAULT_ADDRESS, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00};
+    if (h_mode() == H_RTU)
+    {
+        h_rx_bytes(bad, sizeof(bad));
+    }
+    else
+    {
+        uint8_t hex[2 * sizeof(bad) + 3];
+        hex[0] = ':';
+        size_t n = 1 + ascii_hex(bad, sizeof(bad), &hex[1]);
+        hex[n++] = '\r';
+        hex[n++] = '\n';
+        h_rx_bytes(hex, n);
+    }
+    (void)h_timer_fire();
+    (void)h_run();
+    TEST_ASSERT_EQUAL(0, h_tx_len());
+    EXPECT_RSP(BYTES(0x03, 0x00, 0x00, 0x00, 0x01), BYTES(0x03, 2, 0x11, 0x11));
 }
 
 int main(void)
 {
     UNITY_BEGIN();
-    FOR_EACH_MODE({ RUN_TEST(test_bytes_received_before_execution_do_not_change_the_request); });
+    FOR_EACH_MODE({
+        RUN_TEST(test_bytes_received_before_execution_do_not_change_the_request);
+        RUN_TEST(test_response_is_dropped_and_the_next_request_answered);
+        RUN_TEST(test_dropped_frames_release_the_buffer);
+    });
     return UNITY_END();
 }

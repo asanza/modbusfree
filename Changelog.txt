@@ -58,6 +58,12 @@ UNRELEASED modbusfree 2.0.0
   - BUGS (TCP)   : A failed eMBTCPInit left the stack in a state where
       eMBEnable crashed; mb_enable now fails.
   - BUGS (UTILS) : xMBUtilSetBits/GetBits accessed one byte past the buffer.
+  - BUGS (SER)   : Characters received between the check of a request and
+      its execution were stored over it, so a mix of two frames could be
+      executed, including bytes that never passed the CRC/LRC or address
+      check. The request is now held until it is answered or dropped, and
+      characters received meanwhile are discarded (SR-07 in
+      SECURITY-REQUIREMENTS.md).
 
 The entries below are the history of FreeModbus.
 

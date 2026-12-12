@@ -103,6 +103,7 @@ static void rtu_start(mb_t *mb)
      * not happen in the middle of a frame on the bus. */
     mb->ser.rx_state = RX_INIT;
     mb->ser.tx_state = TX_IDLE;
+    mb->ser.rx_hold = MB_HOLD_NONE;
     mb->port->serial_enable(mb->port_ctx, true, false);
     mb->port->timer_enable(mb->port_ctx);
     mb_exit_critical(mb);
@@ -157,9 +158,11 @@ static mb_err_t rtu_send(mb_t *mb, uint8_t address, uint8_t *pdu, uint16_t len)
     (void)pdu;
     MB_ASSERT(pdu == &mb->ser.buf[RTU_PDU_OFF] && len <= MB_PDU_SIZE_MAX);
     mb_enter_critical(mb);
-    /* If the receiver is no longer idle the master has started a new frame
-     * because we were too slow: drop the response. */
-    if (mb->ser.rx_state == RX_IDLE)
+    /* If the master has started talking again we were too slow: drop the
+     * response. Either way the receive buffer is free again. */
+    bool interrupted = mb->ser.rx_hold == MB_HOLD_INTERRUPTED;
+    mb->ser.rx_hold = MB_HOLD_NONE;
+    if (!interrupted && mb->ser.rx_state == RX_IDLE)
     {
         uint8_t *buf = mb->ser.buf;
         uint16_t count = (uint16_t)(len + 1);
@@ -195,8 +198,23 @@ static mb_err_t rtu_send(mb_t *mb, uint8_t address, uint8_t *pdu, uint16_t len)
     return status;
 }
 
+static void rtu_release(mb_t *mb)
+{
+    mb_enter_critical(mb);
+    mb->ser.rx_hold = MB_HOLD_NONE;
+    mb_exit_critical(mb);
+}
+
 static void rtu_rx_byte(mb_t *mb, uint8_t byte)
 {
+    if (mb->ser.rx_hold != MB_HOLD_NONE)
+    {
+        /* A request waits in the buffer: do not overwrite it. Note that the
+         * master is talking, and drop characters until t3.5 of silence. */
+        mb->ser.rx_hold = MB_HOLD_INTERRUPTED;
+        mb->ser.rx_state = RX_ERROR;
+        return;
+    }
     switch (mb->ser.rx_state)
     {
     case RX_INIT:
@@ -303,7 +321,9 @@ static bool rtu_on_timer(mb_t *mb)
         break;
 
     case RX_RCV:
-        /* t3.5 after the last character: the frame is complete. */
+        /* t3.5 after the last character: the frame is complete. Hold it
+         * until it has been answered or dropped. */
+        mb->ser.rx_hold = MB_HOLD_REQUEST;
         need_poll = mb_port_post_event(mb, MB_EV_FRAME_RECEIVED);
         break;
 
@@ -324,6 +344,7 @@ const mb_transport_t mb_rtu_transport = {
     .close = rtu_close,
     .receive = rtu_receive,
     .send = rtu_send,
+    .release = rtu_release,
     .on_rx_bytes = rtu_on_rx_bytes,
     .on_tx_empty = rtu_on_tx_empty,
     .on_tx_done = rtu_on_tx_done,

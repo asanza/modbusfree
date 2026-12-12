@@ -92,6 +92,14 @@ typedef char mb_handler_table_too_small[DEFAULT_HANDLER_COUNT <= MB_FUNC_HANDLER
 
 /* ------------------------------- helpers ------------------------------- */
 
+static void release_frame(mb_t *mb)
+{
+    if (mb->transport->release != NULL)
+    {
+        mb->transport->release(mb);
+    }
+}
+
 #if MB_RTU_ENABLED || MB_ASCII_ENABLED
 static bool serial_ops_complete(const mb_port_ops_t *p)
 {
@@ -298,6 +306,7 @@ static mb_err_t execute(mb_t *mb)
     /* Broadcasts are executed but never answered. */
     if (mb->rcv_address == MB_ADDRESS_BROADCAST)
     {
+        release_frame(mb);
         return MB_OK;
     }
 
@@ -343,10 +352,11 @@ mb_err_t mb_poll(mb_t *mb)
 
     case MB_EV_FRAME_RECEIVED:
         status = mb->transport->receive(mb, &mb->rcv_address, &mb->frame, &mb->frame_len);
-        if (status == MB_OK &&
-            (mb->rcv_address == mb->address || mb->rcv_address == MB_ADDRESS_BROADCAST))
+        if (status != MB_OK ||
+            (mb->rcv_address != mb->address && mb->rcv_address != MB_ADDRESS_BROADCAST) ||
+            !mb_port_post_event(mb, MB_EV_EXECUTE))
         {
-            (void)mb_port_post_event(mb, MB_EV_EXECUTE);
+            release_frame(mb);
         }
         break;
 

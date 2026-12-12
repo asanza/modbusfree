@@ -145,10 +145,12 @@ jobs:
       - name: Replay the fuzz seed corpus under ASan and UBSan
         run: |
           python3 fuzz/make_seeds.py corpus
-          gcc -g -std=c99 -Wall -Wextra -Wpedantic -Werror -DFUZZ_STANDALONE \
-            -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -Ifuzz -Iinclude -Isrc fuzz/fuzz_modbusfree.c src/mb.c src/mb_*.c -o fuzz_replay
-          ./fuzz_replay corpus/*
+          for io in 0 1; do
+            gcc -g -std=c99 -Wall -Wextra -Wpedantic -Werror -DFUZZ_STANDALONE \
+              -DMB_SER_BUFFERED_IO=$io -fsanitize=address,undefined -fno-sanitize-recover=all \
+              -Ifuzz -Iinclude -Isrc fuzz/fuzz_modbusfree.c src/mb.c src/mb_*.c -o fuzz_replay
+            ./fuzz_replay corpus/*
+          done
 
   format:
     name: clang-format

@@ -101,6 +101,9 @@
 #ifndef MB_STATS_ENABLED
 #error "modbusfree: MB_STATS_ENABLED missing from modbusfree_config.h (see the example)"
 #endif
+#ifndef MB_SER_BUFFERED_IO
+#error "modbusfree: MB_SER_BUFFERED_IO missing from modbusfree_config.h (see the example)"
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -234,32 +237,32 @@ typedef struct mb_port_ops
     void (*serial_close)(void *ctx);
 
     /** Enables/disables the receiver and the transmitter. While the receiver
-     * is enabled, call mb_port_on_rx() for every received character. While
-     * the transmitter is enabled, call mb_port_on_tx_empty() whenever it can
-     * accept a character (including right after it has been enabled).
+     * is enabled, report every received character: mb_port_on_rx(), or with
+     * MB_SER_BUFFERED_IO mb_port_on_rx_bytes() or mb_port_on_rx_frame().
+     * Without MB_SER_BUFFERED_IO, while the transmitter is enabled, call
+     * mb_port_on_tx_empty() whenever it can accept a character (including
+     * right after it has been enabled).
      * The receiver stays enabled while a request waits for its response;
      * keep delivering characters then. The stack does not store them (the
      * request in the buffer must not change), but they tell it that the
      * master has moved on, so the response is dropped. */
     void (*serial_enable)(void *ctx, bool rx_enable, bool tx_enable);
 
-    /** Reads the received character. Called from mb_port_on_rx(). Optional:
-     * a port that only uses mb_port_on_rx_bytes() or mb_port_on_rx_frame()
-     * does not need it. */
+#if MB_SER_BUFFERED_IO
+    /** Starts sending `len` characters (DMA, FIFO). An RTU frame is passed
+     * in one call; an ASCII frame in blocks of up to MB_SER_TX_CHUNK
+     * characters. `data` stays valid until the port calls
+     * mb_port_on_tx_done(), which it must do once the last character has
+     * left the transmitter (not from inside serial_send). Return false if
+     * the transfer cannot be started. */
+    bool (*serial_send)(void *ctx, const uint8_t *data, uint16_t len);
+#else
+    /** Reads the received character. Called from mb_port_on_rx(). */
     bool (*serial_get_byte)(void *ctx, uint8_t *byte);
 
-    /** Writes a character. Called from mb_port_on_tx_empty(). Required
-     * unless serial_send is provided. */
+    /** Writes a character. Called from mb_port_on_tx_empty(). */
     bool (*serial_put_byte)(void *ctx, uint8_t byte);
-
-    /** Optional. Buffered transmission (DMA, FIFO): starts sending `len`
-     * characters. When set, the stack uses it instead of serial_put_byte and
-     * ignores mb_port_on_tx_empty(). An RTU frame is passed in one call; an
-     * ASCII frame in blocks of up to MB_SER_TX_CHUNK characters. `data`
-     * stays valid until the port calls mb_port_on_tx_done(), which it must
-     * do once the last character has left the transmitter (not from inside
-     * serial_send). Return false if the transfer cannot be started. */
-    bool (*serial_send)(void *ctx, const uint8_t *data, uint16_t len);
+#endif
 
     /** Configures a one-shot timer of `timeout_50us` * 50 microseconds.
      * Return false on failure. */
@@ -312,8 +315,10 @@ typedef struct mb_port_ops
 
     /* ------------------------ critical sections ------------------------- */
 
-    /** Optional. Protect the stack against the interrupt handlers of this
-     * instance, e.g. by masking the UART and timer interrupts. Not nested. */
+    /** Protect the stack against the interrupt handlers of this instance,
+     * e.g. by masking the UART and timer interrupts. Not nested. Required:
+     * a port whose mb_port_on_*() calls never interrupt the task that calls
+     * mb_poll() can pass functions that do nothing. */
     void (*enter_critical)(void *ctx);
     void (*exit_critical)(void *ctx);
 } mb_port_ops_t;
@@ -321,14 +326,13 @@ typedef struct mb_port_ops
 /* --------------------------- port -> stack ---------------------------- */
 
 #if MB_RTU_ENABLED || MB_ASCII_ENABLED
-/** A character has been received; the stack reads it with serial_get_byte.
- * Returns true if an event was posted (an RTOS port may want to request a
- * context switch). */
-bool mb_port_on_rx(mb_t *mb);
-
-/** Several characters have been received at once, for example from a UART
- * FIFO or a DMA transfer ended by an idle line. The same as calling
- * mb_port_on_rx() for each of them in order. The data is copied. */
+/*
+ * These return true if an event was posted (an RTOS port may want to
+ * request a context switch).
+ */
+#if MB_SER_BUFFERED_IO
+/** Characters have been received, for example from a UART FIFO or a DMA
+ * transfer ended by an idle line. The data is copied. */
 bool mb_port_on_rx_bytes(mb_t *mb, const uint8_t *data, uint16_t len);
 
 /** A complete frame has been received, its end detected by the port (for
@@ -337,11 +341,15 @@ bool mb_port_on_rx_bytes(mb_t *mb, const uint8_t *data, uint16_t len);
  * the stack's t3.5 timer. In ASCII the frame ends with its LF as usual. */
 bool mb_port_on_rx_frame(mb_t *mb, const uint8_t *data, uint16_t len);
 
-/** The transmitter can accept the next character (byte mode only). */
-bool mb_port_on_tx_empty(mb_t *mb);
-
 /** The block passed to serial_send() has been transmitted completely. */
 bool mb_port_on_tx_done(mb_t *mb);
+#else
+/** A character has been received; the stack reads it with serial_get_byte. */
+bool mb_port_on_rx(mb_t *mb);
+
+/** The transmitter can accept the next character. */
+bool mb_port_on_tx_empty(mb_t *mb);
+#endif
 
 /** The timer has expired. */
 bool mb_port_on_timer(mb_t *mb);
@@ -539,9 +547,9 @@ typedef struct mb_config
 /** Size of the serial frame buffer: address + PDU + CRC. */
 #define MB_SER_BUF_SIZE 256
 
-/** Largest block passed to serial_send() in ASCII mode, which encodes the
- * frame into a buffer of this size as it goes. RTU sends from the frame
- * buffer in one block. */
+/** Largest block passed to serial_send() (MB_SER_BUFFERED_IO) in ASCII
+ * mode, which encodes the frame into a buffer of this size as it goes. RTU
+ * sends from the frame buffer in one block. */
 #define MB_SER_TX_CHUNK 32
 
 /** Size of a Modbus TCP ADU: MBAP header + PDU. */
@@ -606,7 +614,7 @@ struct mb_instance
             volatile uint16_t shadow_sum;
             volatile uint8_t rx_high; /* ASCII: high nibble of the byte */
             uint8_t buf[MB_SER_BUF_SIZE];
-#if MB_ASCII_ENABLED
+#if MB_ASCII_ENABLED && MB_SER_BUFFERED_IO
             uint8_t tx_chunk[MB_SER_TX_CHUNK]; /* buffered ASCII transmission */
 #endif
         } ser;
@@ -686,7 +694,8 @@ void *mb_get_user(const mb_t *mb);
 /* -------------------------------- counters ------------------------------ */
 
 /** Copies the counters of the instance (all zero when MB_STATS_ENABLED is
- * 0). Safe to call while the stack runs. */
+ * 0). Safe to call while the stack runs, from the task that calls
+ * mb_poll(). */
 void mb_get_stats(mb_t *mb, mb_stats_t *stats);
 
 /** Sets all counters to zero. */

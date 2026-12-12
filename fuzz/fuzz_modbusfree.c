@@ -7,15 +7,16 @@
  * fake port, so the fuzzer explores frame contents and the order of
  * interrupts, polls and TCP data:
  *
- *   byte 0      mode = b % 3 (RTU, ASCII, TCP); bit 2: buffered serial I/O;
- *               bit 3: authorize() refuses some accesses; bit 4: TCP answers
- *               unit 1 only
+ *   byte 0      mode = b % 3 (RTU, ASCII, TCP); bit 2: ignored (it chose
+ *               buffered serial I/O, now a build option); bit 3: authorize()
+ *               refuses some accesses; bit 4: TCP answers unit 1 only
  *   then ops    op = b % 7
  *     0 n data  serial: n characters arrive; TCP: n bytes from the client
  *     1         t3.5 / character timer expires
  *     2         one mb_poll()
  *     3         transmitter interrupt(s) until the response has left
- *     4 n data  serial: n characters as one frame (mb_port_on_rx_frame);
+ *     4 n data  serial: n characters as one frame (mb_port_on_rx_frame; in
+ *               byte mode the characters, then in RTU the t3.5 timer);
  *               TCP: the client reconnects (n and data ignored)
  *     5         run: poll and transmit until nothing is pending
  *     6 k       the next k % 8 ops run inside the next data callback, as
@@ -32,6 +33,9 @@
  *   - Every transmitted frame is well formed and carries our address.
  *   - SR-09: at the end, after the line goes quiet, a valid request is
  *     answered.
+ *
+ * Serial I/O is by characters; build with -DMB_SER_BUFFERED_IO=1 for the
+ * buffered port interface (fuzz_modbusfree_buffered).
  *
  * libFuzzer:
  *   clang -g -O1 -fsanitize=fuzzer,address,undefined -Ifuzz -Iinclude -Isrc \
@@ -64,7 +68,6 @@ typedef struct
 {
     mb_t *mb;
     mb_mode_t mode;
-    bool buffered;
     bool rx_en, tx_en, timer_en;
     uint8_t rx_byte;
     bool tx_busy; /* buffered transmission in progress */
@@ -153,6 +156,17 @@ static void p_serial_enable(void *ctx, bool rx, bool tx)
     fz->rx_en = rx;
     fz->tx_en = tx;
 }
+#if MB_SER_BUFFERED_IO
+static bool p_serial_send(void *ctx, const uint8_t *data, uint16_t len)
+{
+    fuzz_t *fz = ctx;
+    CHECK(fz->tx_en && !fz->tx_busy && len > 0 && fz->txlen + len <= sizeof(fz->tx));
+    memcpy(&fz->tx[fz->txlen], data, len);
+    fz->txlen += len;
+    fz->tx_busy = true;
+    return true;
+}
+#else
 static bool p_get_byte(void *ctx, uint8_t *b)
 {
     *b = ((fuzz_t *)ctx)->rx_byte;
@@ -165,15 +179,7 @@ static bool p_put_byte(void *ctx, uint8_t b)
     fz->tx[fz->txlen++] = b;
     return true;
 }
-static bool p_serial_send(void *ctx, const uint8_t *data, uint16_t len)
-{
-    fuzz_t *fz = ctx;
-    CHECK(fz->tx_en && !fz->tx_busy && len > 0 && fz->txlen + len <= sizeof(fz->tx));
-    memcpy(&fz->tx[fz->txlen], data, len);
-    fz->txlen += len;
-    fz->tx_busy = true;
-    return true;
-}
+#endif
 static bool p_timer_init(void *ctx, uint16_t t)
 {
     (void)ctx, (void)t;
@@ -202,27 +208,27 @@ static bool p_tcp_send(void *ctx, const uint8_t *adu, uint16_t len)
     return true;
 }
 
-static const mb_port_ops_t byte_ops = {
+static void p_critical(void *ctx)
+{
+    (void)ctx; /* no interrupts: the harness calls everything in turn */
+}
+
+static const mb_port_ops_t ops = {
     .serial_init = p_serial_init,
     .serial_enable = p_serial_enable,
+#if MB_SER_BUFFERED_IO
+    .serial_send = p_serial_send,
+#else
     .serial_get_byte = p_get_byte,
     .serial_put_byte = p_put_byte,
+#endif
     .timer_init = p_timer_init,
     .timer_enable = p_timer_enable,
     .timer_disable = p_timer_disable,
     .tcp_init = p_tcp_init,
     .tcp_send = p_tcp_send,
-};
-
-static const mb_port_ops_t buffered_ops = {
-    .serial_init = p_serial_init,
-    .serial_enable = p_serial_enable,
-    .serial_send = p_serial_send,
-    .timer_init = p_timer_init,
-    .timer_enable = p_timer_enable,
-    .timer_disable = p_timer_disable,
-    .tcp_init = p_tcp_init,
-    .tcp_send = p_tcp_send,
+    .enter_critical = p_critical,
+    .exit_critical = p_critical,
 };
 
 /* ------------------------------ callbacks ------------------------------ */
@@ -418,19 +424,18 @@ static void tcp_feed(fuzz_t *fz)
 
 static void transmit(fuzz_t *fz)
 {
-    if (fz->buffered)
+#if MB_SER_BUFFERED_IO
+    for (int guard = 0; fz->tx_busy && guard < 64; guard++)
     {
-        for (int guard = 0; fz->tx_busy && guard < 64; guard++)
-        {
-            fz->tx_busy = false;
-            (void)mb_port_on_tx_done(fz->mb);
-        }
-        return;
+        fz->tx_busy = false;
+        (void)mb_port_on_tx_done(fz->mb);
     }
+#else
     for (int guard = 0; fz->tx_en && guard < 1100; guard++)
     {
         (void)mb_port_on_tx_empty(fz->mb);
     }
+#endif
 }
 
 static void run(fuzz_t *fz)
@@ -450,30 +455,6 @@ static void run(fuzz_t *fz)
     }
 }
 
-static void receive(fuzz_t *fz, const uint8_t *data, size_t n, bool frame)
-{
-    if (!fz->rx_en)
-    {
-        return; /* port contract: nothing is delivered while rx is disabled */
-    }
-    if (frame)
-    {
-        (void)mb_port_on_rx_frame(fz->mb, data, (uint16_t)n);
-    }
-    else if (fz->buffered && n > 0)
-    {
-        (void)mb_port_on_rx_bytes(fz->mb, data, (uint16_t)n);
-    }
-    else
-    {
-        for (size_t i = 0; i < n && fz->rx_en; i++)
-        {
-            fz->rx_byte = data[i];
-            (void)mb_port_on_rx(fz->mb);
-        }
-    }
-}
-
 static void timer(fuzz_t *fz)
 {
     if (fz->timer_en)
@@ -481,6 +462,34 @@ static void timer(fuzz_t *fz)
         fz->timer_en = false; /* one-shot */
         (void)mb_port_on_timer(fz->mb);
     }
+}
+
+static void receive(fuzz_t *fz, const uint8_t *data, size_t n, bool frame)
+{
+    if (!fz->rx_en)
+    {
+        return; /* port contract: nothing is delivered while rx is disabled */
+    }
+#if MB_SER_BUFFERED_IO
+    if (frame)
+    {
+        (void)mb_port_on_rx_frame(fz->mb, data, (uint16_t)n);
+    }
+    else if (n > 0)
+    {
+        (void)mb_port_on_rx_bytes(fz->mb, data, (uint16_t)n);
+    }
+#else
+    for (size_t i = 0; i < n && fz->rx_en; i++)
+    {
+        fz->rx_byte = data[i];
+        (void)mb_port_on_rx(fz->mb);
+    }
+    if (frame && fz->mode == MB_MODE_RTU)
+    {
+        timer(fz); /* the end of the frame */
+    }
+#endif
 }
 
 static void run_op(fuzz_t *fz, bool in_callback)
@@ -617,7 +626,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     fuzz_t *fz = calloc(1, sizeof(*fz));
     CHECK(fz != NULL);
     fz->mode = modes[data[0] % 3];
-    fz->buffered = fz->mode != MB_MODE_TCP && (data[0] & 0x04) != 0;
     fz->deny = (data[0] & 0x08) != 0;
     fz->data = data;
     fz->size = size;
@@ -627,7 +635,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
     mb_config_t cfg = {
         .mode = fz->mode,
-        .port = fz->buffered ? &buffered_ops : &byte_ops,
+        .port = &ops,
         .port_ctx = fz,
         .callbacks = &callbacks,
         .user = fz,

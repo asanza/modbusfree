@@ -2,10 +2,11 @@
  * Copyright (c) 2026 Diego Asanza
  * SPDX-License-Identifier: Apache-2.0
  *
- * Buffered serial I/O: serial_send with mb_port_on_tx_done, and received
- * data delivered in blocks (mb_port_on_rx_bytes) or as whole frames
- * (mb_port_on_rx_frame). The behavioural suite also runs in this mode (the
- * "bufio" flavour); these tests cover what is specific to it.
+ * Buffered serial I/O (MB_SER_BUFFERED_IO): serial_send with
+ * mb_port_on_tx_done, and received data delivered in blocks
+ * (mb_port_on_rx_bytes) or as whole frames (mb_port_on_rx_frame). The
+ * behavioural suite also runs in this mode (the "bufio" flavour); these
+ * tests cover what is specific to it, and are only built for it.
  */
 #include "fake_port.h"
 #include "frames.h"
@@ -32,8 +33,7 @@ void setUp(void)
 {
     model_reset(&model);
     fake_reset(&port, &mb, false);
-    port.buffered = true;
-    ops = fake_ops_buffered;
+    ops = fake_ops;
     memset(&mb, 0, sizeof(mb));
 }
 
@@ -171,21 +171,6 @@ static void test_rtu_back_to_receiving_after_tx_done(void)
     TEST_ASSERT_EQUAL(MB_OK, mb_poll(&mb)); /* frame sent */
 }
 
-static void test_tx_empty_is_ignored_in_buffered_mode(void)
-{
-    start(MB_MODE_RTU);
-    uint8_t frame[64];
-    size_t n = read_request(MB_MODE_RTU, 1, frame);
-    fake_rx(&port, frame, n);
-    TEST_ASSERT_TRUE(fake_timer_fire(&port));
-    (void)mb_poll(&mb);
-    size_t sent = port.txlen;
-    TEST_ASSERT_FALSE(mb_port_on_tx_empty(&mb));
-    TEST_ASSERT_FALSE(mb_port_on_tx_empty(&mb));
-    TEST_ASSERT_EQUAL_size_t(sent, port.txlen);
-    TEST_ASSERT_TRUE(port.tx_en);
-}
-
 static void test_spurious_tx_done_is_ignored(void)
 {
     start(MB_MODE_RTU);
@@ -196,14 +181,6 @@ static void test_spurious_tx_done_is_ignored(void)
     start(MB_MODE_ASCII);
     TEST_ASSERT_FALSE(mb_port_on_tx_done(&mb));
     TEST_ASSERT_FALSE(mb_event_pending(&mb));
-}
-
-static void test_tx_done_is_ignored_in_byte_mode(void)
-{
-    port.buffered = false;
-    ops = fake_ops;
-    start(MB_MODE_RTU);
-    TEST_ASSERT_FALSE(mb_port_on_tx_done(&mb));
 }
 
 static void test_send_failure_drops_the_response(void)
@@ -415,21 +392,6 @@ static void test_rx_arguments(void)
     TEST_ASSERT_FALSE(mb_port_on_rx_frame(&mb, NULL, 0));
 }
 
-static void test_byte_and_block_receive_can_be_mixed(void)
-{
-    ops = fake_ops_buffered;
-    ops.serial_get_byte = fake_ops.serial_get_byte;
-    start(MB_MODE_RTU);
-    uint8_t frame[64];
-    size_t n = read_request(MB_MODE_RTU, 1, frame);
-    port.buffered = false; /* fake_rx: one interrupt per character */
-    fake_rx(&port, frame, 3);
-    port.buffered = true;
-    fake_rx_frame(&port, &frame[3], n - 3);
-    TEST_ASSERT_EQUAL(MB_OK, fake_run(&port));
-    assert_read_response(MB_MODE_RTU, 1);
-}
-
 int main(void)
 {
     UNITY_BEGIN();
@@ -437,9 +399,7 @@ int main(void)
     RUN_TEST(test_ascii_response_is_sent_in_chunks);
     RUN_TEST(test_receiver_returns_only_after_the_last_block);
     RUN_TEST(test_rtu_back_to_receiving_after_tx_done);
-    RUN_TEST(test_tx_empty_is_ignored_in_buffered_mode);
     RUN_TEST(test_spurious_tx_done_is_ignored);
-    RUN_TEST(test_tx_done_is_ignored_in_byte_mode);
     RUN_TEST(test_send_failure_drops_the_response);
     RUN_TEST(test_ascii_send_failure_in_a_later_block);
     RUN_TEST(test_rx_bytes_in_any_block_size);
@@ -452,6 +412,5 @@ int main(void)
     RUN_TEST(test_ascii_rx_frame);
     RUN_TEST(test_ascii_rx_bytes_with_partial_frame_keep_timeout_running);
     RUN_TEST(test_rx_arguments);
-    RUN_TEST(test_byte_and_block_receive_can_be_mixed);
     return UNITY_END();
 }

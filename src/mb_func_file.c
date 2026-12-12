@@ -114,8 +114,8 @@ mb_exception_t mb_func_write_file_record(mb_t *mb, const mb_request_t *req, uint
     }
 
     /* Structure first: every sub-request and its records within the frame. */
-    uint16_t end = *len;
-    uint16_t pos = FILE_SUBS_OFF;
+    uint_fast16_t end = *len;
+    uint_fast16_t pos = FILE_SUBS_OFF;
     if (pos == end)
     {
         return MB_EX_ILLEGAL_DATA_VALUE;
@@ -131,7 +131,7 @@ mb_exception_t mb_func_write_file_record(mb_t *mb, const mb_request_t *req, uint
         {
             return MB_EX_ILLEGAL_DATA_VALUE;
         }
-        pos = (uint16_t)(pos + FILE_SUB_SIZE + 2 * sub.count);
+        pos += FILE_SUB_SIZE + 2u * sub.count;
     }
     /* Then addresses, then permission, for all of them. */
     for (pos = FILE_SUBS_OFF; pos < end;)
@@ -141,7 +141,7 @@ mb_exception_t mb_func_write_file_record(mb_t *mb, const mb_request_t *req, uint
         {
             return MB_EX_ILLEGAL_DATA_ADDRESS;
         }
-        pos = (uint16_t)(pos + FILE_SUB_SIZE + 2 * sub.count);
+        pos += FILE_SUB_SIZE + 2u * sub.count;
     }
     for (pos = FILE_SUBS_OFF; pos < end;)
     {
@@ -152,7 +152,7 @@ mb_exception_t mb_func_write_file_record(mb_t *mb, const mb_request_t *req, uint
         {
             return exception;
         }
-        pos = (uint16_t)(pos + FILE_SUB_SIZE + 2 * sub.count);
+        pos += FILE_SUB_SIZE + 2u * sub.count;
     }
     for (pos = FILE_SUBS_OFF; pos < end;)
     {
@@ -163,7 +163,7 @@ mb_exception_t mb_func_write_file_record(mb_t *mb, const mb_request_t *req, uint
         {
             return exception;
         }
-        pos = (uint16_t)(pos + FILE_SUB_SIZE + 2 * sub.count);
+        pos += FILE_SUB_SIZE + 2u * sub.count;
     }
     /* The response echoes the request. */
     return MB_EX_NONE;
@@ -196,10 +196,10 @@ mb_exception_t mb_func_read_file_record(mb_t *mb, const mb_request_t *req, uint8
     {
         uint16_t file, record, count;
     } subs[FILE_READ_SUBS_MAX];
-    uint16_t n = (uint16_t)(bytes / FILE_SUB_SIZE);
+    uint_fast16_t n = bytes / FILE_SUB_SIZE;
     uint32_t rsp_len = FILE_SUBS_OFF;
     bool addresses_ok = true;
-    for (uint16_t i = 0; i < n; i++)
+    for (uint_fast16_t i = 0; i < n; i++)
     {
         file_sub_t sub = parse_sub(&pdu[FILE_SUBS_OFF + i * FILE_SUB_SIZE]);
         if (sub.count < 1 || sub.count > FILE_READ_RECORDS_MAX)
@@ -220,7 +220,7 @@ mb_exception_t mb_func_read_file_record(mb_t *mb, const mb_request_t *req, uint8
     {
         return MB_EX_ILLEGAL_DATA_ADDRESS;
     }
-    for (uint16_t i = 0; i < n; i++)
+    for (uint_fast16_t i = 0; i < n; i++)
     {
         mb_request_t access =
             file_access(req, MB_REG_READ, subs[i].file, subs[i].record, subs[i].count);
@@ -231,8 +231,8 @@ mb_exception_t mb_func_read_file_record(mb_t *mb, const mb_request_t *req, uint8
         }
     }
 
-    uint16_t pos = FILE_SUBS_OFF;
-    for (uint16_t i = 0; i < n; i++)
+    uint_fast16_t pos = FILE_SUBS_OFF;
+    for (uint_fast16_t i = 0; i < n; i++)
     {
         mb_request_t access =
             file_access(req, MB_REG_READ, subs[i].file, subs[i].record, subs[i].count);
@@ -243,7 +243,7 @@ mb_exception_t mb_func_read_file_record(mb_t *mb, const mb_request_t *req, uint8
         }
         pdu[pos] = (uint8_t)(1 + 2 * subs[i].count);
         pdu[pos + 1] = FILE_REF_TYPE;
-        pos = (uint16_t)(pos + 2 + 2 * subs[i].count);
+        pos += 2u + 2u * subs[i].count;
     }
     pdu[FILE_BYTES_OFF] = (uint8_t)(rsp_len - FILE_SUBS_OFF);
     *len = (uint16_t)rsp_len;

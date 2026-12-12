@@ -20,7 +20,6 @@ typedef struct fake_port
 {
     mb_t *mb;
     bool port_events; /* uses fake_ops_events */
-    bool buffered;    /* uses fake_ops_buffered: serial_send and on_rx_bytes */
 
     /* serial */
     bool rx_en, tx_en;
@@ -33,7 +32,7 @@ typedef struct fake_port
     unsigned serial_init_calls;
     unsigned serial_close_calls;
 
-    /* buffered serial I/O */
+    /* buffered serial I/O (MB_SER_BUFFERED_IO) */
     size_t rx_chunk;       /* characters per mb_port_on_rx_bytes call, 0: all */
     bool tx_busy;          /* a serial_send block is in flight */
     unsigned send_calls;   /* serial_send calls */
@@ -76,23 +75,22 @@ typedef struct fake_port
     bool fail_tcp_send;
 } fake_port_t;
 
+/* Serial I/O by characters or, with MB_SER_BUFFERED_IO, by blocks. */
 /* Uses the stack's built-in event slot. */
 extern const mb_port_ops_t fake_ops;
 /* Provides event_post / event_get. */
 extern const mb_port_ops_t fake_ops_events;
-/* Buffered serial I/O: serial_send instead of put_byte, no get_byte. */
-extern const mb_port_ops_t fake_ops_buffered;
 
-/* Byte-mode or buffered serial I/O follows the test flavour (H_BUFFERED_IO)
- * unless fp->buffered is changed before the instance is initialised. */
 void fake_reset(fake_port_t *fp, mb_t *mb, bool port_events);
 const mb_port_ops_t *fake_ops_for(const fake_port_t *fp);
 
 /* Receives characters: one interrupt per character in byte mode, blocks of
  * rx_chunk characters in buffered mode. */
 void fake_rx(fake_port_t *fp, const uint8_t *data, size_t len);
-/* Buffered mode: a whole frame through mb_port_on_rx_frame. */
+#if MB_SER_BUFFERED_IO
+/* A whole frame through mb_port_on_rx_frame. */
 void fake_rx_frame(fake_port_t *fp, const uint8_t *data, size_t len);
+#endif
 bool fake_timer_fire(fake_port_t *fp);
 bool fake_event_pending(const fake_port_t *fp);
 

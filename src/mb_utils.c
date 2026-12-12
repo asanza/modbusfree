@@ -43,7 +43,7 @@ void mb_util_set_bits(uint8_t *buf, uint16_t bit_offset, uint8_t nbits, uint8_t 
 {
     MB_ASSERT(nbits >= 1 && nbits <= 8);
 
-    uint16_t byte_offset = (uint16_t)(bit_offset / BITS_PER_BYTE);
+    unsigned byte_offset = bit_offset / BITS_PER_BYTE;
     unsigned shift = bit_offset % BITS_PER_BYTE;
     unsigned mask = ((1U << nbits) - 1U) << shift;
     unsigned bits = ((unsigned)value << shift) & mask;
@@ -66,7 +66,7 @@ uint8_t mb_util_get_bits(const uint8_t *buf, uint16_t bit_offset, uint8_t nbits)
 {
     MB_ASSERT(nbits >= 1 && nbits <= 8);
 
-    uint16_t byte_offset = (uint16_t)(bit_offset / BITS_PER_BYTE);
+    unsigned byte_offset = bit_offset / BITS_PER_BYTE;
     unsigned shift = bit_offset % BITS_PER_BYTE;
     unsigned word = buf[byte_offset];
     if (shift + nbits > BITS_PER_BYTE)

@@ -67,11 +67,24 @@
 #define MB_ASCII_TIMEOUT_SEC 1
 
 /**
- * RTU: keep the transmitter enabled after the last byte has been handed to
- * the UART, and switch back to receiving on the next transmitter-empty
- * notification. Use this when the port reports "transmission complete"
- * rather than "transmit register empty", so the final character is not cut
- * off (for example RS-485 direction control).
+ * Serial I/O (RTU and ASCII) in blocks instead of single characters.
+ *
+ * 0: the port reports each received character with mb_port_on_rx(), which
+ *    reads it with serial_get_byte, and sends one character at a time with
+ *    serial_put_byte from mb_port_on_tx_empty().
+ * 1: the port hands over received characters in blocks with
+ *    mb_port_on_rx_bytes() or mb_port_on_rx_frame(), and sends blocks with
+ *    serial_send (DMA, FIFO), reporting their end with mb_port_on_tx_done().
+ *                                        CMake: MODBUSFREE_SER_BUFFERED_IO
+ */
+#define MB_SER_BUFFERED_IO 0
+
+/**
+ * RTU without MB_SER_BUFFERED_IO: keep the transmitter enabled after the
+ * last byte has been handed to the UART, and switch back to receiving on
+ * the next transmitter-empty notification. Use this when the port reports
+ * "transmission complete" rather than "transmit register empty", so the
+ * final character is not cut off (for example RS-485 direction control).
  *                                   CMake: MODBUSFREE_RTU_TX_COMPLETE_EMPTY
  */
 #define MB_RTU_TX_COMPLETE_EMPTY 0

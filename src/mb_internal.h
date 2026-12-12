@@ -52,6 +52,14 @@
 
 #include <stddef.h>
 
+/* Keeps a function out of line where inlining it at every call costs more
+ * code than the calls. */
+#if defined(__GNUC__)
+#define MB_NOINLINE __attribute__((noinline))
+#else
+#define MB_NOINLINE
+#endif
+
 /* Instance states. Zero is "not initialised" so a zeroed mb_t is safe. */
 enum
 {
@@ -113,8 +121,8 @@ typedef struct mb_transport
     /* Received characters, from mb_port_on_rx (one), _rx_bytes or _rx_frame
      * (end_of_frame set). */
     bool (*on_rx_bytes)(mb_t *mb, const uint8_t *data, uint16_t len, bool end_of_frame);
-    bool (*on_tx_empty)(mb_t *mb);
-    bool (*on_tx_done)(mb_t *mb);
+    /* mb_port_on_tx_empty, or mb_port_on_tx_done with MB_SER_BUFFERED_IO. */
+    bool (*on_tx)(mb_t *mb);
     bool (*on_timer)(mb_t *mb);
 } mb_transport_t;
 
@@ -128,25 +136,17 @@ extern const mb_transport_t mb_ascii_transport;
 extern const mb_transport_t mb_tcp_transport;
 #endif
 
-static inline void mb_enter_critical(mb_t *mb)
-{
-    if (mb->port->enter_critical != NULL)
-    {
-        mb->port->enter_critical(mb->port_ctx);
-    }
-}
+/* The port's critical section functions, which mb_init() requires. Not
+ * inline: a call through the port at every use takes more code. */
+void mb_enter_critical(mb_t *mb);
+void mb_exit_critical(mb_t *mb);
 
-static inline void mb_exit_critical(mb_t *mb)
-{
-    if (mb->port->exit_critical != NULL)
-    {
-        mb->port->exit_critical(mb->port_ctx);
-    }
-}
-
-/* Counters. MB_COUNT where the caller already excludes the interrupt
- * handlers (in them, or inside a critical section), MB_COUNT_LOCKED from
- * task context otherwise. */
+/* Counters. MB_COUNT where nothing else can update the counter at the same
+ * time: in the interrupt handlers, inside a critical section, and for the
+ * counters only mb_poll() updates (server_messages, exceptions, busy,
+ * no_responses, dropped, denied), which the application reads from the
+ * same task. MB_COUNT_LOCKED from task context for the counters the
+ * interrupt handlers (or the TCP data callback) update too. */
 #if MB_STATS_ENABLED
 void mb_count_locked(mb_t *mb, uint32_t *counter);
 #define MB_COUNT(mb, field) ((mb)->stats.field++)
@@ -168,9 +168,9 @@ mb_exception_t mb_error_to_exception(mb_err_t error);
 /* True if `count` items starting at protocol address `address` can be
  * passed to a callback: callbacks get 1-based 16-bit addresses, so the last
  * item must be at protocol address 0xFFFE or below. */
-static inline bool mb_address_range_ok(uint16_t address, uint16_t count)
+static inline bool mb_address_range_ok(uint_fast16_t address, uint_fast16_t count)
 {
-    return (uint32_t)address + count <= 0xFFFFu;
+    return (uint32_t)address + (uint32_t)count <= 0xFFFFu;
 }
 
 /* Data access for the built-in handlers: the callback of `req->table`, or
@@ -187,7 +187,7 @@ mb_exception_t mb_access(mb_t *mb, const mb_request_t *req, uint8_t *buf);
 /* Frame ownership shared by RTU and ASCII (mb_ser.c). The first three run
  * in the receive interrupt, the others in mb_poll(). */
 void mb_ser_frame_start(mb_t *mb);
-bool mb_ser_frame_byte(mb_t *mb, uint8_t byte, uint16_t max);
+bool mb_ser_frame_byte(mb_t *mb, uint_fast8_t byte, uint_fast16_t max);
 bool mb_ser_frame_end(mb_t *mb, bool complete);
 mb_rx_t mb_ser_receive(mb_t *mb, uint8_t *unit, uint8_t **pdu, uint16_t *len);
 bool mb_ser_may_send(mb_t *mb);

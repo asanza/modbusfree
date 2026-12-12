@@ -92,18 +92,19 @@ static const uint8_t crc_table_lo[] = {
 };
 /* clang-format on */
 
-uint16_t mb_crc16_update(uint16_t crc, uint8_t byte)
+/* The locals and parameters have the native width of the target
+ * (uint_fast*_t): on 32-bit targets that avoids truncating at every step.
+ * A CRC stays within 16 bits by construction. */
+uint_fast16_t mb_crc16_update(uint_fast16_t crc, uint_fast8_t byte)
 {
-    uint8_t crc_hi = (uint8_t)(crc >> 8);
-    uint8_t index = (uint8_t)((crc & 0xFF) ^ byte);
-    uint8_t crc_lo = (uint8_t)(crc_hi ^ crc_table_hi[index]);
-    crc_hi = crc_table_lo[index];
-    return (uint16_t)((unsigned)crc_hi << 8 | crc_lo);
+    uint_fast8_t index = (uint_fast8_t)((crc ^ byte) & 0xFF);
+    uint_fast16_t crc_lo = ((crc >> 8) ^ crc_table_hi[index]) & 0xFF;
+    return ((uint_fast16_t)crc_table_lo[index] << 8) | crc_lo;
 }
 
-uint16_t mb_crc16(const uint8_t *data, uint16_t len)
+uint_fast16_t mb_crc16(const uint8_t *data, uint_fast16_t len)
 {
-    uint16_t crc = 0xFFFF;
+    uint_fast16_t crc = 0xFFFF;
     while (len-- > 0)
     {
         crc = mb_crc16_update(crc, *data++);
@@ -111,12 +112,12 @@ uint16_t mb_crc16(const uint8_t *data, uint16_t len)
     return crc;
 }
 
-uint8_t mb_lrc(const uint8_t *data, uint16_t len)
+uint8_t mb_lrc(const uint8_t *data, uint_fast16_t len)
 {
-    uint8_t sum = 0;
+    uint_fast8_t sum = 0;
     while (len-- > 0)
     {
-        sum = (uint8_t)(sum + *data++);
+        sum = (uint_fast8_t)(sum + *data++);
     }
     return (uint8_t)(-sum);
 }

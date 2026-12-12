@@ -88,7 +88,7 @@ void mb_ser_frame_start(mb_t *mb)
     }
 }
 
-bool mb_ser_frame_byte(mb_t *mb, uint8_t byte, uint16_t max)
+bool mb_ser_frame_byte(mb_t *mb, uint_fast8_t byte, uint_fast16_t max)
 {
     if (!shadowing(mb))
     {
@@ -96,7 +96,7 @@ bool mb_ser_frame_byte(mb_t *mb, uint8_t byte, uint16_t max)
         {
             return false;
         }
-        SER.buf[SER.rx_pos++] = byte;
+        SER.buf[SER.rx_pos++] = (uint8_t)byte;
         return true;
     }
     if (SER.shadow != SHADOW_IN_FRAME)
@@ -109,14 +109,14 @@ bool mb_ser_frame_byte(mb_t *mb, uint8_t byte, uint16_t max)
     }
     if (SER.shadow_len == 0)
     {
-        SER.shadow_addr = byte;
+        SER.shadow_addr = (uint8_t)byte;
     }
     else if (SER.shadow_len == 1)
     {
-        SER.shadow_fc = byte;
+        SER.shadow_fc = (uint8_t)byte;
     }
-    SER.shadow_sum = mb->mode == MB_MODE_RTU ? mb_crc16_update(SER.shadow_sum, byte)
-                                             : (uint16_t)(uint8_t)(SER.shadow_sum + byte);
+    SER.shadow_sum = (uint16_t)(mb->mode == MB_MODE_RTU ? mb_crc16_update(SER.shadow_sum, byte)
+                                                        : (SER.shadow_sum + byte) & 0xFF);
     SER.shadow_len++;
     return true;
 }
@@ -195,9 +195,9 @@ mb_rx_t mb_ser_receive(mb_t *mb, uint8_t *unit, uint8_t **pdu, uint16_t *len)
         return MB_RX_NONE;
     }
 
-    uint16_t pos = SER.rx_pos;
+    uint_fast16_t pos = SER.rx_pos;
     bool rtu = mb->mode == MB_MODE_RTU;
-    uint16_t trailer = rtu ? 2 : 1;
+    uint_fast16_t trailer = rtu ? 2 : 1;
     bool ok = rtu ? (pos >= RTU_SIZE_MIN && pos <= RTU_SIZE_MAX && mb_crc16(SER.buf, pos) == 0)
                   : (pos >= ASCII_SIZE_MIN && pos <= ASCII_SIZE_MAX && mb_lrc(SER.buf, pos) == 0);
     if (!ok)

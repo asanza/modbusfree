@@ -85,9 +85,9 @@ static void tcp_close(mb_t *mb)
     }
 }
 
-static uint16_t adu_size(const mb_t *mb)
+static uint_fast16_t adu_size(const mb_t *mb)
 {
-    return (uint16_t)(MBAP_UID + mb_get_u16(&TCP.buf[MBAP_LEN]));
+    return MBAP_UID + (uint_fast16_t)mb_get_u16(&TCP.buf[MBAP_LEN]);
 }
 
 mb_err_t mb_port_on_tcp_data(mb_t *mb, const uint8_t *data, uint16_t len, uint16_t *taken)
@@ -114,27 +114,26 @@ mb_err_t mb_port_on_tcp_data(mb_t *mb, const uint8_t *data, uint16_t len, uint16
     }
 
     /* The buffer is ours until the ADU is complete. */
-    uint16_t n = 0;
+    uint_fast16_t n = 0;
     while (n < len)
     {
-        uint16_t pos = TCP.pos;
-        uint16_t want =
-            pos < MBAP_SIZE ? (uint16_t)(MBAP_SIZE - pos) : (uint16_t)(adu_size(mb) - pos);
-        uint16_t chunk = (uint16_t)(len - n) < want ? (uint16_t)(len - n) : want;
+        uint_fast16_t pos = TCP.pos;
+        uint_fast16_t want = pos < MBAP_SIZE ? MBAP_SIZE - pos : adu_size(mb) - pos;
+        uint_fast16_t chunk = len - n < want ? len - n : want;
         memcpy(&TCP.buf[pos], &data[n], chunk);
-        n = (uint16_t)(n + chunk);
-        pos = (uint16_t)(pos + chunk);
-        TCP.pos = pos;
+        n += chunk;
+        pos += chunk;
+        TCP.pos = (uint16_t)pos;
 
         if (pos == MBAP_SIZE)
         {
             /* Check the header before taking the rest of the ADU. */
-            uint16_t mbap_len = mb_get_u16(&TCP.buf[MBAP_LEN]);
+            uint_fast16_t mbap_len = mb_get_u16(&TCP.buf[MBAP_LEN]);
             if (mb_get_u16(&TCP.buf[MBAP_PID]) != MBAP_PROTOCOL_ID || mbap_len < MBAP_LEN_MIN ||
                 mbap_len > MBAP_LEN_MAX)
             {
                 TCP.pos = 0;
-                *taken = n;
+                *taken = (uint16_t)n;
                 MB_COUNT_LOCKED(mb, bus_errors);
                 return MB_EIO;
             }
@@ -142,7 +141,7 @@ mb_err_t mb_port_on_tcp_data(mb_t *mb, const uint8_t *data, uint16_t len, uint16
         if (pos > MBAP_SIZE - 1 && pos == adu_size(mb))
         {
             /* Complete: hold it for mb_poll(), and take nothing more. */
-            *taken = n;
+            *taken = (uint16_t)n;
             mb_enter_critical(mb);
             TCP.hold = MB_HOLD_WAITING;
             TCP.interrupted = false;
@@ -162,7 +161,7 @@ mb_err_t mb_port_on_tcp_data(mb_t *mb, const uint8_t *data, uint16_t len, uint16
             return MB_OK;
         }
     }
-    *taken = n;
+    *taken = (uint16_t)n;
     return MB_OK;
 }
 
@@ -232,13 +231,13 @@ static mb_err_t tcp_send(mb_t *mb, uint8_t *pdu, uint16_t len)
     mb_exit_critical(mb);
     if (interrupted)
     {
-        MB_COUNT_LOCKED(mb, dropped);
-        MB_COUNT_LOCKED(mb, no_responses);
+        MB_COUNT(mb, dropped);
+        MB_COUNT(mb, no_responses);
         status = MB_EIO;
     }
     else
     {
-        uint16_t mbap_len = (uint16_t)(len + 1);
+        uint_fast16_t mbap_len = len + 1u;
         TCP.buf[MBAP_LEN] = (uint8_t)(mbap_len >> 8);
         TCP.buf[MBAP_LEN + 1] = (uint8_t)(mbap_len & 0xFF);
         if (!mb->port->tcp_send(mb->port_ctx, TCP.buf, (uint16_t)(len + MBAP_SIZE)))

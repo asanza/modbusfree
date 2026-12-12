@@ -41,13 +41,13 @@
 #include <stdint.h>
 
 /* CRC-16 of a Modbus RTU frame. The CRC of a frame including its CRC is 0. */
-uint16_t mb_crc16(const uint8_t *data, uint16_t len);
+uint_fast16_t mb_crc16(const uint8_t *data, uint_fast16_t len);
 
 /* Adds one byte to a CRC-16 that started at 0xFFFF. */
-uint16_t mb_crc16_update(uint16_t crc, uint8_t byte);
+uint_fast16_t mb_crc16_update(uint_fast16_t crc, uint_fast8_t byte);
 
 /* LRC of a Modbus ASCII frame (two's complement of the byte sum). The LRC
  * of a frame including its LRC is 0. */
-uint8_t mb_lrc(const uint8_t *data, uint16_t len);
+uint8_t mb_lrc(const uint8_t *data, uint_fast16_t len);
 
 #endif

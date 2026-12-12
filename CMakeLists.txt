@@ -35,6 +35,8 @@ option(MODBUSFREE_RTU "Modbus RTU support" ON)
 option(MODBUSFREE_ASCII "Modbus ASCII support" ON)
 option(MODBUSFREE_TCP "Modbus TCP support" OFF)
 set(MODBUSFREE_ASCII_TIMEOUT_SEC 1 CACHE STRING "Modbus ASCII character timeout in seconds (1..3)")
+option(MODBUSFREE_SER_BUFFERED_IO
+    "Serial I/O in blocks (serial_send, mb_port_on_rx_bytes) instead of single characters" OFF)
 option(MODBUSFREE_RTU_TX_COMPLETE_EMPTY
     "RTU: the port's transmitter interrupt means 'transmission complete'" OFF)
 
@@ -92,7 +94,7 @@ macro(_modbusfree_bool var)
         set(${var}_01 0)
     endif()
 endmacro()
-foreach(opt RTU ASCII TCP RTU_TX_COMPLETE_EMPTY ASSERT STATS
+foreach(opt RTU ASCII TCP SER_BUFFERED_IO RTU_TX_COMPLETE_EMPTY ASSERT STATS
         FUNC_FC01 FUNC_FC02 FUNC_FC03 FUNC_FC04 FUNC_FC05 FUNC_FC06
         FUNC_FC15 FUNC_FC16 FUNC_FC17 FUNC_FC20 FUNC_FC21 FUNC_FC23)
     _modbusfree_bool(MODBUSFREE_${opt})
@@ -104,6 +106,7 @@ modbusfree_write_config(${MODBUSFREE_GENERATED_INCLUDE_DIR}/modbusfree_config.h 
     MB_ASCII_ENABLED=${MODBUSFREE_ASCII_01}
     MB_TCP_ENABLED=${MODBUSFREE_TCP_01}
     MB_ASCII_TIMEOUT_SEC=${MODBUSFREE_ASCII_TIMEOUT_SEC}
+    MB_SER_BUFFERED_IO=${MODBUSFREE_SER_BUFFERED_IO_01}
     MB_RTU_TX_COMPLETE_EMPTY=${MODBUSFREE_RTU_TX_COMPLETE_EMPTY_01}
     MB_FUNC_HANDLERS_MAX=${MODBUSFREE_HANDLERS_MAX}
     MB_FUNC_OTHER_REP_SLAVEID_BUF=${MODBUSFREE_SLAVE_ID_SIZE}
@@ -131,10 +134,7 @@ set(MODBUSFREE_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/mb_ser.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/mb_tcp.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/mb_crc.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/mb_func_coils.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/mb_func_discrete.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/mb_func_holding.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/mb_func_input.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/mb_func_data.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/mb_func_other.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/mb_func_file.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/mb_utils.c)

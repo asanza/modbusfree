@@ -7,6 +7,10 @@
 #define MB_ASCII_ENABLED 1
 #define MB_TCP_ENABLED 1
 #define MB_ASCII_TIMEOUT_SEC 1
+/* -DMB_SER_BUFFERED_IO=1 builds the buffered variant of the target. */
+#ifndef MB_SER_BUFFERED_IO
+#define MB_SER_BUFFERED_IO 0
+#endif
 #define MB_RTU_TX_COMPLETE_EMPTY 0
 #define MB_FUNC_HANDLERS_MAX 16
 #define MB_FUNC_OTHER_REP_SLAVEID_BUF 251
